@@ -56,6 +56,9 @@ fn scheduling_name(s: Scheduling) -> &'static str {
 
 pub(super) struct Multistream {
     model: RuntimeModel,
+    /// Declared before `device` so shard 1 drops first (see `Engine::split`).
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    split: Option<schedule::Split>,
     device: Device,
     cache: Geometry,
     arena: Arena,
@@ -156,25 +159,69 @@ impl Multistream {
         let cache = Geometry::new(&model, cache::Encoding::Fp16);
         // Charge the growing shared cache against optional weight residency,
         // not admission. The minimum KV storage is small and grows as needed.
-        let mut device = Device::new(
-            &model,
-            ordinal,
-            arena,
-            channels * N_SLOT * NCH * 3,
-            cache.allocation(),
-            cache.encoding(),
-            cap * N_SLOT * 2 * NKV * model::HD * size_of::<u16>() + adapter_bytes,
-            prefill,
-            reload::Placement::Untracked,
-        )?;
+        let kv_workspace_bytes =
+            cap * N_SLOT * 2 * NKV * model::HD * size_of::<u16>() + adapter_bytes;
+        let open = |ordinal| {
+            Self::open_shard(&model, &cache, arena, kv_workspace_bytes, channels, prefill, ordinal)
+        };
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        let (mut device, split) = (open(ordinal)?, Option::<schedule::Split>::None);
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        let (device, split) = match driver::split_devices()? {
+            None => (open(ordinal)?, None),
+            Some(ordinals) => {
+                let mut pair = driver::ShardPair::new(ordinals[0], ordinals[1])?;
+                let transport = pair.select_transport(driver::TransportRequest::from_env())?;
+                if transport != driver::PeerTransport::Dmabuf {
+                    return Err(ScheduleError::UnsupportedOption {
+                        option: "INK_ROCM_DEVICES",
+                        requirement: "the pipeline split needs the dma-buf peer transport (INK_PEER_TRANSPORT=auto or dmabuf)",
+                    }
+                    .into());
+                }
+                // Up to nine vectors of a full 256-row chunk per crossing.
+                pair.warm_crossing(9 * arena_rows * E * 4)?;
+                eprintln!(
+                    "[inkspren] pipeline split over GPU {} (shard 0) and GPU {} (shard 1), crossing at layer {}",
+                    ordinals[0],
+                    ordinals[1],
+                    inkspren_core::traversal::SPLIT_LAYER
+                );
+                let shard = |index, pair: &driver::ShardPair| {
+                    Device::load_shard(
+                        &model,
+                        arena,
+                        channels * N_SLOT * NCH * 3,
+                        cache.allocation(),
+                        cache.encoding(),
+                        kv_workspace_bytes,
+                        prefill,
+                        &inkspren_core::runtime::SparseOptions::default(),
+                        index,
+                        pair,
+                    )
+                };
+                let first = shard(0, &pair)?;
+                let second = shard(1, &pair)?;
+                (first, Some(schedule::Split { device: second, pair, trace: None, cutoff: std::cell::RefCell::new(None) }))
+            }
+        };
+        let (mut device, mut split) = (device, split);
         #[cfg(feature = "iq3")]
         if model.uses_packed_iq() && !device.uses_native_iq3_prefill() {
             return Err(MultistreamGpuError::RequiresNativeIq3Experts.into());
         }
         device.load_multistream_attention()?;
+        if let Some(split) = split.as_mut() {
+            split.device.load_multistream_attention()?;
+            split.pair.sync()?;
+        }
+
 
         let mut ms = Self {
             model,
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            split,
             device,
             cache,
             arena,
@@ -189,9 +236,116 @@ impl Multistream {
             no_patch,
         };
         ms.install_plan_with_raw(adapter, explicit_patches, no_patch)?;
-        ms.device.stream.synchronize()?;
+        ms.sync_all()?;
         ms.warm_preamble()?;
         Ok(ms)
+    }
+
+    /// Opens the whole model on GPU `ordinal`, or with `INK_ROCM_DEVICES` set shard 0 of the
+    /// split on its first device. Both shards run every multistream kernel; shard 1 also gets
+    /// `load_multistream_attention` from the caller.
+    #[allow(clippy::too_many_arguments)]
+    fn open_shard(
+        model: &RuntimeModel,
+        cache: &Geometry,
+        arena: Arena,
+        kv_workspace_bytes: usize,
+        channels: usize,
+        prefill: PrefillPolicy,
+        ordinal: usize,
+    ) -> Result<Device> {
+        Device::new(
+            model,
+            ordinal,
+            arena,
+            channels * N_SLOT * NCH * 3,
+            cache.allocation(),
+            cache.encoding(),
+            kv_workspace_bytes,
+            prefill,
+            reload::Placement::Untracked,
+        )
+    }
+
+    /// Runs `f` on shard 0 and then on shard 1 (state both replicas hold: KV, `cs`, `toks`,
+    /// the patch plan and the adapter).
+    fn each_shard(&mut self, mut f: impl FnMut(&mut Device) -> Result<()>) -> Result<()> {
+        f(&mut self.device)?;
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        if let Some(split) = self.split.as_mut() {
+            f(&mut split.device)?;
+        }
+        Ok(())
+    }
+
+    /// Drains every shard's stream (the one device without a split).
+    fn sync_all(&mut self) -> Result<()> {
+        self.each_shard(|device| device.stream.synchronize().map_err(Into::into))
+    }
+
+    /// Grows the multistream FP16 KV to `required` keys on shard 0 and replays the same growth
+    /// on shard 1, so both replicas keep one layout.
+    fn reserve_kv(&mut self, required: usize) -> Result<()> {
+        let before = self.cache.capacities_now();
+        self.cache
+            .reserve_multistream(required, self.cap, &mut self.device)?;
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        if let Some(split) = self.split.as_mut() {
+            let now = self.cache.capacities_now();
+            if now != before && !self.cache.resize_replica(&mut split.device, before, now)? {
+                return Err(ScheduleError::UnsupportedOption {
+                    option: "INK_ROCM_DEVICES",
+                    requirement: "shard 1 could not grow its KV replica",
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Stamps tick `tick` on the newly occupied key tape slots `range` of every shard.
+    fn upload_ticks(&mut self, range: std::ops::Range<usize>, tick: i32) -> Result<()> {
+        let ticks = [tick; inkspren_core::multistream::tick::MAX_CHANNELS];
+        self.upload_tape(range, &ticks)
+    }
+
+    /// Uploads `ticks[..range.len()]` into the key tape slots `range` of every shard, growing
+    /// both tapes first so they keep one layout.
+    fn upload_tape(&mut self, range: std::ops::Range<usize>, ticks: &[i32]) -> Result<()> {
+        let cap = self.cap;
+        self.each_shard(|device| {
+            device.reserve_tokens(range.end, cap)?;
+            device
+                .stream
+                .memcpy_htod(
+                    &ticks[..range.len()],
+                    &mut device.toks.slice_mut(range.clone()),
+                )
+                .map_err(Into::into)
+        })
+    }
+
+    /// The plan and the adapter are the same on both shards; the adapter payload is one
+    /// buffer the kernels index with absolute offsets, so shard 1 gets its own copy.
+    fn install_replica(
+        &mut self,
+        #[cfg(all(feature = "rocm", feature = "iq3"))] plan: &inkspren_core::implant::PatchPlan,
+        #[cfg(all(feature = "rocm", feature = "iq3"))] adapter: Option<&str>,
+    ) -> Result<()> {
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        return Ok(());
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        if let Some(split) = self.split.as_mut() {
+            split.device.set_patch_plan(&self.model, plan.clone())?;
+            if let Some(path) = adapter {
+                let raw = inkspren_core::multistream::imsa::Adapter::parse(fs::read(path)?)
+                    .map_err(|detail| MultistreamGpuError::InvalidAdapterArchive {
+                        detail: detail.into(),
+                    })?;
+                split.device.attach_imsa_raw(&self.model, path.to_string(), raw)?;
+            }
+        }
+        Ok(())
     }
 
     fn install_plan_with_raw(
@@ -213,10 +367,12 @@ impl Multistream {
         for (name, reason) in &plan.skipped {
             eprintln!("[implant] skipped {name:?} (incompatible): {reason}");
         }
-        self.device.set_patch_plan(&self.model, plan)?;
+        self.device.set_patch_plan(&self.model, plan.clone())?;
+        let adapter_path = adapter.as_ref().map(|(path, _)| path.clone());
         if let Some((path, raw)) = adapter {
             self.device.attach_imsa_raw(&self.model, path, raw)?;
         }
+        self.install_replica(&plan, adapter_path.as_deref())?;
         let active = self.device.patch_plan();
         if !active.is_empty() {
             eprintln!(
@@ -253,9 +409,11 @@ impl Multistream {
     }
 
     pub(super) fn reset(&mut self) -> Result<()> {
-        self.device.reset_implants()?;
-        self.device.reset()?;
-        self.device.stream.synchronize()?;
+        self.each_shard(|device| {
+            device.reset_implants()?;
+            device.reset()
+        })?;
+        self.sync_all()?;
         self.clock.reset();
         self.broken = false;
         self.warm_preamble()
@@ -265,6 +423,17 @@ impl Multistream {
         self.device
             .imsa_adapter()
             .map_or(INKLING_SILENCE, |a| a.spec.raw.silence_id)
+    }
+
+    /// `INK_TRACE_LOGITS=1`: FNV-1a hash of every projected output head's logits row after the
+    /// forward of `tick` (the `Engine::trace_logits` unit, read where the head ran).
+    fn trace_logits(&self, tick: u32, logits: &[Vec<f32>]) {
+        if std::env::var_os("INK_TRACE_LOGITS").is_none() {
+            return;
+        }
+        for (head, row) in logits.iter().enumerate() {
+            eprintln!("[trace-logits] tick={tick} head={head} hash={:016x}", crate::logits_hash(row));
+        }
     }
 
     fn warm_preamble(&mut self) -> Result<()> {
@@ -322,20 +491,15 @@ impl Multistream {
             .map_err(inkspren_core::CoreError::from)?;
         let tick_i32 =
             i32::try_from(plan.tick).map_err(|_| MultistreamGpuError::TickCounterExhausted)?;
-        self.cache
-            .reserve_multistream(plan.key_count, self.cap, &mut self.device)?;
+        self.reserve_kv(plan.key_count)?;
         if plan.key_count != plan.past_keys {
-            self.device.reserve_tokens(plan.key_count, self.cap)?;
-            let ticks = [tick_i32; inkspren_core::multistream::tick::MAX_CHANNELS];
-            self.device.stream.memcpy_htod(
-                &ticks[..plan.key_count - plan.past_keys],
-                &mut self.device.toks.slice_mut(plan.past_keys..plan.key_count),
-            )?;
+            self.upload_ticks(plan.past_keys..plan.key_count, tick_i32)?;
         }
         self.broken = true;
         let mut step = Step::new(
             &self.model,
             &mut self.device,
+            self.split.as_mut(),
             &self.cache,
             self.arena,
             self.prefill,
@@ -385,20 +549,15 @@ impl Multistream {
             .map_err(inkspren_core::CoreError::from)?;
         let tick_i32 =
             i32::try_from(plan.tick).map_err(|_| MultistreamGpuError::TickCounterExhausted)?;
-        self.cache
-            .reserve_multistream(plan.key_count, self.cap, &mut self.device)?;
+        self.reserve_kv(plan.key_count)?;
         if plan.key_count != plan.past_keys {
-            self.device.reserve_tokens(plan.key_count, self.cap)?;
-            let ticks = [tick_i32; inkspren_core::multistream::tick::MAX_CHANNELS];
-            self.device.stream.memcpy_htod(
-                &ticks[..plan.key_count - plan.past_keys],
-                &mut self.device.toks.slice_mut(plan.past_keys..plan.key_count),
-            )?;
+            self.upload_ticks(plan.past_keys..plan.key_count, tick_i32)?;
         }
         self.broken = true;
         let mut step = Step::new(
             &self.model,
             &mut self.device,
+            self.split.as_mut(),
             &self.cache,
             self.arena,
             self.prefill,
@@ -448,20 +607,15 @@ impl Multistream {
             .map_err(inkspren_core::CoreError::from)?;
         let tick_i32 =
             i32::try_from(plan.tick).map_err(|_| MultistreamGpuError::TickCounterExhausted)?;
-        self.cache
-            .reserve_multistream(plan.key_count, self.cap, &mut self.device)?;
+        self.reserve_kv(plan.key_count)?;
         if plan.key_count != plan.past_keys {
-            self.device.reserve_tokens(plan.key_count, self.cap)?;
-            let ticks = [tick_i32; inkspren_core::multistream::tick::MAX_CHANNELS];
-            self.device.stream.memcpy_htod(
-                &ticks[..plan.key_count - plan.past_keys],
-                &mut self.device.toks.slice_mut(plan.past_keys..plan.key_count),
-            )?;
+            self.upload_ticks(plan.past_keys..plan.key_count, tick_i32)?;
         }
         self.broken = true;
         let mut step = Step::new(
             &self.model,
             &mut self.device,
+            self.split.as_mut(),
             &self.cache,
             self.arena,
             self.prefill,
@@ -544,21 +698,16 @@ impl Multistream {
             plans.push(plan);
         }
         let max_key_count = plans.last().unwrap().key_count;
-        self.cache
-            .reserve_multistream(max_key_count, self.cap, &mut self.device)?;
+        self.reserve_kv(max_key_count)?;
         if let Some(&(first_k, _, _)) = tick_stamps.first() {
             let last_k = tick_stamps.last().unwrap().1;
-            self.device.reserve_tokens(last_k, self.cap)?;
             let mut host_ticks = vec![0i32; last_k - first_k];
             for &(s, e, tv) in &tick_stamps {
                 for slot in s..e {
                     host_ticks[slot - first_k] = tv;
                 }
             }
-            self.device.stream.memcpy_htod(
-                &host_ticks,
-                &mut self.device.toks.slice_mut(first_k..last_k),
-            )?;
+            self.upload_tape(first_k..last_k, &host_ticks)?;
         }
         let flat_rows: Vec<Row> = plans.iter().flat_map(|p| p.rows.iter().copied()).collect();
         self.broken = true;
@@ -567,6 +716,7 @@ impl Multistream {
         let mut step = Step::new(
             &self.model,
             &mut self.device,
+            self.split.as_mut(),
             &self.cache,
             self.arena,
             self.prefill,
@@ -635,21 +785,16 @@ impl Multistream {
             plans.push(plan);
         }
         let max_key_count = plans.last().unwrap().key_count;
-        self.cache
-            .reserve_multistream(max_key_count, self.cap, &mut self.device)?;
+        self.reserve_kv(max_key_count)?;
         if let Some(&(first_k, _, _)) = tick_stamps.first() {
             let last_k = tick_stamps.last().unwrap().1;
-            self.device.reserve_tokens(last_k, self.cap)?;
             let mut host_ticks = vec![0i32; last_k - first_k];
             for &(s, e, tv) in &tick_stamps {
                 for slot in s..e {
                     host_ticks[slot - first_k] = tv;
                 }
             }
-            self.device.stream.memcpy_htod(
-                &host_ticks,
-                &mut self.device.toks.slice_mut(first_k..last_k),
-            )?;
+            self.upload_tape(first_k..last_k, &host_ticks)?;
         }
         let flat_rows: Vec<Row> = plans.iter().flat_map(|p| p.rows.iter().copied()).collect();
         self.broken = true;
@@ -658,6 +803,7 @@ impl Multistream {
         let mut step = Step::new(
             &self.model,
             &mut self.device,
+            self.split.as_mut(),
             &self.cache,
             self.arena,
             self.prefill,
@@ -739,15 +885,9 @@ impl Multistream {
             .map_err(inkspren_core::CoreError::from)?;
         let tick_i32 =
             i32::try_from(plan.tick).map_err(|_| MultistreamGpuError::TickCounterExhausted)?;
-        self.cache
-            .reserve_multistream(plan.key_count, self.cap, &mut self.device)?;
+        self.reserve_kv(plan.key_count)?;
         if plan.key_count != plan.past_keys {
-            self.device.reserve_tokens(plan.key_count, self.cap)?;
-            let ticks = [tick_i32; inkspren_core::multistream::tick::MAX_CHANNELS];
-            self.device.stream.memcpy_htod(
-                &ticks[..plan.key_count - plan.past_keys],
-                &mut self.device.toks.slice_mut(plan.past_keys..plan.key_count),
-            )?;
+            self.upload_ticks(plan.past_keys..plan.key_count, tick_i32)?;
         }
         // Don't commit the host clock if a launch/readback fails. Convolution
         // may already have advanced on the device, so refuse another tick until reset.
@@ -755,6 +895,7 @@ impl Multistream {
         let mut step = Step::new(
             &self.model,
             &mut self.device,
+            self.split.as_mut(),
             &self.cache,
             self.arena,
             self.prefill,
@@ -762,6 +903,7 @@ impl Multistream {
         let strict =
             (self.scheduling == Scheduling::Strict).then_some(self.clock.layout().channels().len());
         let mut logits = step.multistream_tick(&plan, project, strict)?;
+        self.trace_logits(plan.tick, &logits);
         let mut sil_probs = vec![0.0f32; self.layout().outputs().len()];
         let sil = self.silence();
         let emitted = match (forced, sampler) {

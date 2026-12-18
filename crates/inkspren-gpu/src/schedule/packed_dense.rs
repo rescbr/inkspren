@@ -47,7 +47,7 @@ impl Step<'_> {
             || self.ms_strict_width.is_some()
             || self.generation
             || !self.prefill.is_fast()
-            || !self.device.packed_dense()
+            || !self.device.dev().packed_dense()
         {
             return self.mv_qk_vector(segs, tokens, arenas, stride, kind);
         }

@@ -1,4 +1,4 @@
-use crate::driver::{self, Buffer, Error, Stream, OOM_STATUS as OOM};
+use crate::driver::{self, Buffer, Context, Error, Stream, OOM_STATUS as OOM};
 use std::sync::Arc;
 
 fn optional_allocation<T>(
@@ -39,7 +39,7 @@ impl<T> DedicatedBuffer<T> {
     ) -> Result<Option<Self>, Error> {
         stream.context().bind_to_thread()?;
         let check_prior = || driver::check_before_alloc(stream.context());
-        let request = || driver::malloc_sync(words * size_of::<T>());
+        let request = || driver::malloc_sync(stream.context(), words * size_of::<T>());
         let acknowledge = || driver::acknowledge_oom(stream.context());
         let Some(raw) =
             optional_allocation(check_prior, request, acknowledge, || stream.synchronize())?
@@ -50,7 +50,7 @@ impl<T> DedicatedBuffer<T> {
             raw,
             // Successful malloc allocated the requested words on the stream device.
             |raw| unsafe { driver::upgrade_ptr(stream, raw, words) },
-            free,
+            |raw| free(stream.context(), raw),
         )?;
         Ok(Some(Self(Some(buffer))))
     }
@@ -109,8 +109,8 @@ pub(crate) fn fence_for_drop(stream: &Stream) {
     }
 }
 
-fn free(raw: u64) {
-    if let Err(error) = driver::free_sync(raw) {
+fn free(ctx: &Context, raw: u64) {
+    if let Err(error) = driver::free_sync(ctx, raw) {
         eprintln!("free synchronous GPU KV page: {error}");
     }
 }
@@ -127,7 +127,7 @@ impl<T> DedicatedBuffer<T> {
         let stream = Arc::clone(buffer.stream());
         let raw = driver::leak_slice(buffer);
         driver::bind_stream_device(&stream)?;
-        driver::free_sync(raw)
+        driver::free_sync(stream.context(), raw)
     }
 }
 

@@ -20,7 +20,6 @@ use crate::cache::DedicatedBuffer;
 use crate::driver::DevicePtr;
 use crate::experts::dispatch::ExpertRows;
 use crate::model::{E, EXT, HD, LOOP_END, LOOP_START, NCH, NKV, N_PHYS};
-use crate::model::arena::N_VEC;
 use inkspren_core::traversal::Visit as TVisit;
 use arrayvec::ArrayVec;
 use std::ops::Range;
@@ -200,7 +199,7 @@ impl Step<'_> {
         let ring_row_stride = (ring_vecs * E) as u32;
         let ring_slot_bytes = (wf_chunk * ring_vecs * E * size_of::<f32>()) as u64;
         let ring_base_addr = {
-            let (ptr, _guard) = ring.buffer().device_ptr(&self.device.stream);
+            let (ptr, _guard) = ring.buffer().device_ptr(&self.device.dev().stream);
             crate::driver::address(ptr)
         };
         let slot_addr = |slot: usize| ring_base_addr + slot as u64 * ring_slot_bytes;
@@ -227,15 +226,16 @@ impl Step<'_> {
                 let c = chunks[step_idx];
                 let rslot = step_idx % 3;
                 let local_start = c.start - start_pos;
-                self.device
-                    .stage_embedding(self.model, &ids[local_start..local_start + c.len])?;
+                let model = self.model;
+                self.device.dev()
+                    .stage_embedding(model, &ids[local_start..local_start + c.len])?;
                 let positions: Range<usize> = c.start..c.start + c.len;
                 self.row_offset = 0;
                 self.visit = 0;
                 self.draft_rows = 0;
                 self.arena_index = 0;
                 self.embed_batch(c.len)?;
-                let mut va = VecAlloc { next: 1, n: N_VEC };
+                let mut va = VecAlloc::new();
                 let mut blocks = Blocks::new();
                 let mut cur = 0usize;
                 for layer in 0..LOOP_START {
@@ -301,7 +301,7 @@ impl Step<'_> {
                 }
 
                 let pinned = [0usize, 1, 2, 3];
-                let mut va = VecAlloc { next: 4, n: N_VEC };
+                let mut va = VecAlloc { next: 4, ..VecAlloc::new() };
                 let mut blocks = Blocks::new();
                 blocks.push(0);
                 let mut cur = 1usize;
@@ -430,8 +430,9 @@ impl Step<'_> {
                         .iq3()
                         .expect("wavefront prefill requires IQ3 experts");
                     let oldest = (t_tot - 1) * stride;
-                    self.device.iq3_experts(
-                        self.model,
+                    let model = self.model;
+                    self.device.dev().iq3_experts(
+                        model,
                         ip,
                         ip,
                         experts,
@@ -506,7 +507,7 @@ impl Step<'_> {
                 blocks.push(1);
                 blocks.push(2);
                 let mut cur = 3usize;
-                let mut va = VecAlloc { next: 4, n: N_VEC };
+                let mut va = VecAlloc { next: 4, ..VecAlloc::new() };
 
                 if let Some(ref_off) = self.ar.loopcd_reference {
                     self.ring_xfer(addr, ring_row_stride, (4 * E) as u32, ref_off, c.len, 0, 2)?;
@@ -550,7 +551,7 @@ impl Step<'_> {
                     blocks.pop();
                     self.draft_tap_at(3, self.ar.fout, c.len, rslot * wf_chunk)?;
                     let local_start = c.start - start_pos;
-                    self.device.publish_draft_at(
+                    self.device.dev().publish_draft_at(
                         c.start,
                         &ids[local_start..local_start + c.len],
                         rslot * wf_chunk,

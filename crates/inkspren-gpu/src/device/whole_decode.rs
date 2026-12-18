@@ -29,6 +29,8 @@ pub(crate) struct VerifyBuffers {
     // Indexed by `width - 2` for widths `2..=VERIFY_MAX_WIDTH`.
     pub graphs: [Option<(VerifyKey, DecodeGraph)>; VERIFY_GRAPH_SLOTS],
     pub paged_graphs: [Option<(VerifyKey, PagedVerifyGraph)>; VERIFY_GRAPH_SLOTS],
+    /// Pipeline split: the same dense trial as segment graphs, one per shard alternating.
+    pub split_graphs: [Option<(VerifyKey, SegmentGraph)>; VERIFY_GRAPH_SLOTS],
     pub table: std::sync::Arc<crate::driver::Buffer<u8>>,
     pub proposals: crate::driver::Buffer<u32>,
     pub metadata: crate::driver::Buffer<u32>,
@@ -40,12 +42,15 @@ pub(crate) struct VerifyBuffers {
 #[cfg(all(feature = "rocm", feature = "iq3"))]
 impl VerifyBuffers {
     pub(crate) fn has_graphs(&self) -> bool {
-        self.graphs.iter().any(Option::is_some) || self.paged_graphs.iter().any(Option::is_some)
+        self.graphs.iter().any(Option::is_some)
+            || self.paged_graphs.iter().any(Option::is_some)
+            || self.split_graphs.iter().any(Option::is_some)
     }
 
     pub(crate) fn clear_graphs(&mut self) {
         self.graphs = std::array::from_fn(|_| None);
         self.paged_graphs = std::array::from_fn(|_| None);
+        self.split_graphs = std::array::from_fn(|_| None);
     }
 }
 
@@ -58,6 +63,7 @@ impl VerifyBuffers {
         Ok(Self {
             graphs: std::array::from_fn(|_| None),
             paged_graphs: std::array::from_fn(|_| None),
+            split_graphs: std::array::from_fn(|_| None),
             table: self.table.clone(),
             proposals: stream.alloc_zeros(VERIFY_MAX_WIDTH)?,
             metadata: stream.alloc_zeros(8 * VERIFY_MAX_WIDTH)?,
@@ -70,6 +76,11 @@ impl VerifyBuffers {
 
 pub(crate) struct WholeDecode {
     pub(crate) graphs: [Option<DecodeGraph>; 4],
+    /// Pipeline split: per variant (same index as `graphs`) one graph per segment, captured on
+    /// its own shard's stream and stitched by the host with the crossing protocol.
+    /// Graphs 4.. belong to embedding tile rows 1.. (`split_slot`): staggered decode keeps
+    /// one row per step in flight (at most four).
+    pub(crate) split_graphs: [Option<SegmentGraph>; 16],
     pub(crate) enabled: bool,
     pub(crate) builds: u64,
     pub(crate) replays: u64,
@@ -81,6 +92,7 @@ impl Default for WholeDecode {
     fn default() -> Self {
         Self {
             graphs: std::array::from_fn(|_| None),
+            split_graphs: Default::default(),
             enabled: false,
             builds: 0,
             replays: 0,
@@ -136,22 +148,23 @@ impl Device {
         self.embedding.upload_step(&self.stream, model, token, meta)
     }
 
+    /// Tile row of this shard's embedding stage that the last decode-step upload used.
+    pub(crate) fn stage_slot(&self) -> usize {
+        self.embedding.last_slot()
+    }
+
+    /// Decode-step uploads of this shard cycle through `slots` tile rows, one per step in
+    /// flight (staggered decode); graphs are captured per row.
+    #[cfg(feature = "serve")]
+    pub(crate) fn set_scalar_ring(&mut self, slots: usize, row_bytes: usize) -> Result<()> {
+        self.embedding.set_scalar_ring(&self.stream, slots, row_bytes)
+    }
+
     pub(crate) fn clear_whole_decode(&mut self) -> Result<()> {
-        let has_graph = self.whole_decode.graphs.iter().any(Option::is_some);
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
-        let has_graph = has_graph
-            || self
-                .whole_decode
-                .verify
-                .as_ref()
-                .is_some_and(VerifyBuffers::has_graphs);
+        let has_graph = self.whole_decode.has_graphs();
         if has_graph {
             self.stream.synchronize()?;
-            self.whole_decode.graphs = std::array::from_fn(|_| None);
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
-            if let Some(v) = &mut self.whole_decode.verify {
-                v.clear_graphs();
-            }
+            self.whole_decode.drop_graphs();
         }
         Ok(())
     }
@@ -179,10 +192,7 @@ impl Device {
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(crate) fn drain_whole_decode(&mut self) -> Result<()> {
         self.stream.synchronize()?;
-        self.whole_decode.graphs = std::array::from_fn(|_| None);
-        if let Some(v) = &mut self.whole_decode.verify {
-            v.clear_graphs();
-        }
+        self.whole_decode.drop_graphs();
         self.whole_decode.enabled = false;
         Ok(())
     }
@@ -195,6 +205,78 @@ impl Device {
         if self.whole_decode.verify.is_some() {
             self.stream.synchronize()?;
             self.whole_decode.verify = None;
+        }
+        Ok(())
+    }
+}
+
+/// Slot of the stitched graph of whole-step variant `index` captured on embedding tile row
+/// `stage` (0 unless steps are staggered).
+pub(crate) const fn split_slot(index: usize, stage: usize) -> usize {
+    index + 4 * stage
+}
+
+impl WholeDecode {
+    pub(crate) fn has_graphs(&self) -> bool {
+        let graphs = self.graphs.iter().any(Option::is_some)
+            || self.split_graphs.iter().any(Option::is_some);
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        let graphs = graphs || self.verify.as_ref().is_some_and(VerifyBuffers::has_graphs);
+        graphs
+    }
+
+    /// Drops every captured whole-step graph (single and segmented); the caller drained the stream.
+    pub(crate) fn drop_graphs(&mut self) {
+        self.graphs = std::array::from_fn(|_| None);
+        self.split_graphs = std::array::from_fn(|_| None);
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        if let Some(v) = &mut self.verify {
+            v.clear_graphs();
+        }
+    }
+}
+
+/// One captured forward of the pipeline split: a graph per segment (alternating shards,
+/// shard 0 first) and the crossing before each segment but the first.
+pub(crate) struct SegmentGraph {
+    pub segments: Vec<DecodeGraph>,
+    pub cuts: Vec<crate::schedule::split::Crossing>,
+}
+
+impl SegmentGraph {
+    /// Launches every segment in order on its shard's stream, each after the crossing that
+    /// feeds it. Host enqueues only.
+    pub(crate) fn replay(
+        &self,
+        mut cross: impl FnMut(&crate::schedule::split::Crossing) -> Result<()>,
+    ) -> Result<()> {
+        let timed = std::env::var_os("INKSPREN_TRACE_SEGMENTS").is_some();
+        let mut marks = std::time::Instant::now();
+        let log = |what: &str, marks: &mut std::time::Instant| {
+            if timed {
+                eprintln!("[segment] {what} us={:.0}", marks.elapsed().as_secs_f64() * 1e6);
+                *marks = std::time::Instant::now();
+            }
+        };
+        for (cut, segment) in self.cuts.iter().zip(self.segments.iter()) {
+            segment.launch()?;
+            if timed {
+                segment.finish();
+                log(&format!("segment shard {}", segment.shard()), &mut marks);
+            }
+            cross(cut)?;
+            if timed {
+                self.segments[0].finish();
+                segment.finish();
+                log(&format!("crossing ->{}", cut.to), &mut marks);
+            }
+        }
+        let last = self.segments.last().expect("a captured split forward has segments");
+        last.launch()?;
+        if timed {
+            self.segments[0].finish();
+            last.finish();
+            log(&format!("segment shard {}", last.shard()), &mut marks);
         }
         Ok(())
     }

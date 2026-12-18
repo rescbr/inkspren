@@ -175,6 +175,10 @@ impl Arena {
 pub(crate) struct VecAlloc {
     pub(crate) next: usize,
     pub(crate) n: usize,
+    /// Shard running the current visit; a new vector is written there.
+    pub(crate) shard: usize,
+    /// Per shard, the vectors whose latest content lives on that shard (split mode only).
+    pub(crate) dirty: [u32; 2],
 }
 
 /// Bit `v` is set while vector `v` is still read by a residual block, a pin or the
@@ -191,11 +195,24 @@ impl Live {
 }
 
 impl VecAlloc {
+    /// Vector 0 is never allocated: the embedding stage writes it on shard 0.
+    pub(crate) fn new() -> Self {
+        Self { next: 1, n: N_VEC, shard: 0, dirty: [1, 0] }
+    }
+
+    /// Vector `v` was just written on the current shard: current there, stale on the other.
+    #[inline]
+    pub(crate) fn written(&mut self, v: usize) {
+        self.dirty[self.shard] |= 1 << v;
+        self.dirty[1 - self.shard] &= !(1 << v);
+    }
+
     pub(crate) fn alloc(&mut self, live: Live) -> usize {
         for _ in 0..self.n {
             let c = self.next;
             self.next = (self.next + 1) % self.n;
             if c != 0 && live.0 & (1 << c) == 0 {
+                self.written(c);
                 return c;
             }
         }

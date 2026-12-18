@@ -18,6 +18,11 @@ mod imp;
 
 pub(crate) use imp::*;
 
+/// Placeholder where the two-device pair does not exist (CUDA, or IQ3 compiled out).
+#[cfg(not(all(feature = "rocm", feature = "iq3")))]
+#[derive(Clone, Copy)]
+pub(crate) struct ShardPair;
+
 #[cfg(feature = "serve")]
 pub(super) fn fail_if_context_lost(error: &crate::GpuError) {
     if error.is_context_lost() {
@@ -158,3 +163,5 @@ Buffers:          210432 kB
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "rocm", feature = "iq3"))]
+mod peer_tests;

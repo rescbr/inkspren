@@ -94,6 +94,10 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
             return Err(UsageError::CommandScope { flag: UsageError::flag(setting), commands: names });
         }
     }
+    #[cfg(all(target_os = "linux", feature = "rocm"))]
+    if let Some(error) = validate_split(command, c, parsed) {
+        return Err(error);
+    }
     if command != "serve" && parsed.origin("tool_prefix_file") == Some(startup::Origin::Cli) {
         return Err(UsageError::CommandScope { flag: "tool-prefix-file".into(), commands: "serve" });
     }
@@ -200,6 +204,72 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
         }
     }
     Ok(())
+}
+
+/// `INK_ROCM_DEVICES=a,b` (pipeline split over two GPUs): only the single-stream `run`,
+/// `chat`, `bench`, `check` and `multistream` paths run the split; everything else refuses up
+/// front rather than silently running one device or misbehaving.
+#[cfg(all(target_os = "linux", feature = "rocm"))]
+fn validate_split(
+    command: &str,
+    c: &startup::Settings,
+    parsed: &startup::Parsed,
+) -> Option<startup::UsageError> {
+    let split = match gpu::split_devices() {
+        Ok(None) => return None,
+        Ok(Some(_)) => true,
+        Err(error) => return Some(startup::UsageError::from(format!(
+            "INK_ROCM_DEVICES: {error} (expected two device ordinals, e.g. 0,1)"
+        ))),
+    };
+    debug_assert!(split);
+    let refuse = |what: &str| {
+        Some(startup::UsageError::from(format!(
+            "{what} is not supported with INK_ROCM_DEVICES (the GPU pipeline split) yet"
+        )))
+    };
+    let unsupported = match command {
+        "run" | "bench" | "check" => {
+            if c.kv4.is_some() {
+                "--kv4"
+            } else {
+                return None;
+            }
+        }
+        "chat" => {
+            if c.local_slots {
+                "--local-slots"
+            } else if c.reuse_prefix_tokens.is_some() {
+                "--reuse-prefix-tokens"
+            } else if c.kv4.is_some() {
+                "--kv4"
+            } else {
+                return None;
+            }
+        }
+        // The concurrent worker swaps each request's KV, `cs`, `toks` and tap lease on both
+        // shards; checkpoints fold shard 1's visits in and restore onto both.
+        "serve" => {
+            if c.kv4.is_some() {
+                "--kv4 (the sparse pager has no split path)"
+            } else if !c.cartridge_dirs.is_empty() {
+                "--cartridge-dir (a splice uploads rows into shard 0's banks only)"
+            } else {
+                return None;
+            }
+        }
+        // Ticks, chunk-mode dumps and the dump daemon cross like the decode; the adapter
+        // payload and the FP16 KV replicate onto both shards.
+        "multistream" => {
+            if matches!(&parsed.command, startup::Command::Multistream(args) if args.device.is_some()) {
+                "`--device` (INK_ROCM_DEVICES names both GPUs)"
+            } else {
+                return None;
+            }
+        }
+        other => return refuse(&format!("`{other}`")),
+    };
+    refuse(unsupported)
 }
 
 /// The settings this backend has no use for, as typed values; the caller prints them.
@@ -502,7 +572,7 @@ fn available_vram_bytes() -> Option<u64> {
         any(feature = "rocm", feature = "cuda")
     ))]
     {
-        gpu::available_vram_bytes()
+        gpu::auto_model_vram_bytes()
     }
     #[cfg(not(all(
         target_os = "linux",

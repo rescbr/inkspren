@@ -10,6 +10,8 @@ use super::{
 };
 use crate::{
     decode_graph::DecodeGraph,
+    device::Device,
+    schedule::Geometry,
     device::whole_decode::{PagedCut, PagedVerifyGraph},
     driver::{self, DevicePtr, DevicePtrMut, LaunchConfig},
     model::{EMBED_SET, EXT},
@@ -34,7 +36,7 @@ impl PagedCapture {
         xin: [u32; 3],
     ) -> Result<()> {
         let graph = driver::end_graph_capture(&self.stream)?;
-        self.total_nodes += driver::graph_nodes(graph)?;
+        self.total_nodes += driver::graph_nodes(&self.stream, graph)?;
         self.segments
             .push(GraphBuilder::finish_captured(&self.stream, graph)?);
         self.cuts.push(PagedCut {
@@ -69,18 +71,22 @@ fn pointer_words(ptr: u64) -> [u32; 2] {
     words(ptr)
 }
 
+/// Device inputs of a trial. The step metadata is uploaded on every shard (each shard's
+/// kernels read their own copy); the proposals and the embedding table live on shard 0.
 #[derive(Clone, Copy)]
 pub(super) struct LiveInputs {
-    metadata: u64,
-    pub(super) proposals: u64,
+    metadata: [u64; 2],
+    /// Packed proposals per shard (shard 1's L17 steering reads its own copy).
+    pub(super) proposals: [u64; 2],
     table: u64,
     head: VerifyHead,
     pub(super) patch_transaction: bool,
 }
 
 impl LiveInputs {
-    pub(super) fn meta_at(self, row: usize) -> [u32; 2] {
-        words(self.metadata + (row * 32) as u64)
+    /// Metadata words of `row` on the shard selected last.
+    pub(super) fn meta_at(self, row: usize, shard: usize) -> [u32; 2] {
+        words(self.metadata[shard] + (row * 32) as u64)
     }
 }
 
@@ -248,7 +254,8 @@ impl VerifyHead {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VerifyKey {
-    journal: [u32; 3],
+    /// Per shard, its conv journal `row0` pointer (the trial's `VerifierPrefix`).
+    journal: [[u32; 3]; 2],
     width: usize,
     tapped: bool,
     head: VerifyHead,
@@ -324,6 +331,8 @@ impl Step<'_> {
 
     // A short valid prefix of the producer buffer is the entire trial. The return
     // receipt is host-visible before traversal, so no EOS/padding row is executed.
+    /// Packs the producer's rows on the shard that owns the drafter and the head (shard 1
+    /// of a split), and returns the receipt with the packed proposals `[root, ids..]`.
     fn verify_proposals(
         &mut self,
         rows: NonNull<i32>,
@@ -331,9 +340,10 @@ impl Step<'_> {
         root: u32,
         eos: u32,
         limit: usize,
-    ) -> Result<([u32; DETECTOR], Option<[f32; 7]>)> {
-        let stream = self.device.stream.clone();
-        let v = self.device.whole_decode.verify.as_ref().unwrap();
+    ) -> Result<([u32; DETECTOR], Option<[f32; 7]>, [u32; WIDTH])> {
+        self.device.select(super::OUTPUT_SET);
+        let stream = self.device.dev().stream.clone();
+        let v = self.device.dev().whole_decode.verify.as_ref().unwrap();
         let proposals = words(driver::address(v.proposals.device_ptr(&stream).0));
         let receipt = words(driver::address(v.receipt.device_ptr(&stream).0));
         let conf_words = conf.map_or([0, 0], |p| words(p.as_ptr() as u64));
@@ -352,43 +362,32 @@ impl Step<'_> {
             (1, 1, 1),
             1,
         )?;
-        let v = self.device.whole_decode.verify.as_ref().unwrap();
+        let v = self.device.dev().whole_decode.verify.as_ref().unwrap();
         let mut result = [0; DETECTOR];
+        let proposals = stream.clone_dtoh(&v.proposals.slice(..WIDTH))?;
+        let mut proposals: [u32; WIDTH] = proposals.try_into().unwrap();
         if conf.is_some() {
             let raw = stream.clone_dtoh(&v.receipt.slice(..15))?;
             result[..8].copy_from_slice(&raw[..8]);
             let parsed = std::array::from_fn(|i| f32::from_bits(raw[8 + i]));
-            Ok((result, Some(parsed)))
-        } else {
-            result[..8].copy_from_slice(&stream.clone_dtoh(&v.receipt.slice(..8))?);
-            Ok((result, None))
+            return Ok((result, Some(parsed), proposals));
         }
+        let _ = &mut proposals;
+        result[..8].copy_from_slice(&stream.clone_dtoh(&v.receipt.slice(..8))?);
+        Ok((result, None, proposals))
     }
 
-    fn verify_eager(&mut self, pos: usize, ids: &[u32], key: VerifyKey) -> Result<()> {
-        self.verifying = true;
-        self.verifier_prefix = key.journal;
-        self.verify_patch_eager = key.patch_transaction;
-        self.device.stream.memcpy_htod(
-            &ids.iter().map(|&id| id as i32).collect::<Vec<_>>(),
-            &mut self.device.toks.slice_mut(pos..pos + ids.len()),
-        )?;
-        self.device.stage_embedding(self.model, ids)?;
-        let all_argmax = !key.head.sampled();
-        self.prefill_body(pos, ids.len(), false, None, None, &[], all_argmax)?;
-        if key.patch_transaction {
-            self.device.finish_verify_trial(ids.len())?;
-        }
-        Ok(())
-    }
-
-    // Caller has already packed a valid proposal of length `key.width` (2..=WIDTH) and saved the transaction.
-    fn verify_graph(&mut self, pos: usize, key: VerifyKey) -> Result<()> {
-        let width = key.width;
-        assert!((2..=WIDTH).contains(&width));
-        let slot = width - 2;
-        let stream = self.device.stream.clone();
-        stream.context().bind_to_thread()?;
+    /// Trial inputs for every shard: uploads the step metadata on each and, for a captured
+    /// trial, the packed proposals into shard 1's token tape (shard 0's VerifyEmbed writes
+    /// them inside the graph). Returns the inputs and whether both shards hold verifier buffers.
+    fn verify_inputs(
+        &mut self,
+        pos: usize,
+        width: usize,
+        proposals: &[u32],
+        head: VerifyHead,
+        patch_transaction: bool,
+    ) -> Result<LiveInputs> {
         let metadata: [[u32; 8]; WIDTH] = std::array::from_fn(|i| {
             if i < width {
                 step_meta(pos + i, full_tau(self.model, pos + i))
@@ -396,41 +395,185 @@ impl Step<'_> {
                 [0; 8]
             }
         });
+        let mut live = LiveInputs {
+            metadata: [0; 2],
+            proposals: [0; 2],
+            table: 0,
+            head,
+            patch_transaction,
+        };
+        for shard in 0..2 {
+            let Some(device) = self.device.shard(shard) else {
+                continue;
+            };
+            let stream = device.stream.clone();
+            let verify = device.whole_decode.verify.as_mut().expect("verifier buffers");
+            stream.memcpy_htod(metadata[..width].as_flattened(), &mut verify.metadata.slice_mut(..width * 8))?;
+            live.metadata[shard] = driver::address(verify.metadata.device_ptr(&stream).0);
+            if shard == 0 {
+                live.table = driver::address(verify.table.device_ptr(&stream).0);
+            }
+            let proposals_words = driver::address(verify.proposals.device_ptr(&stream).0);
+            live.proposals[shard] = proposals_words;
+            stream.memcpy_htod(proposals, &mut verify.proposals.slice_mut(..proposals.len()))?;
+            if shard != 0 {
+                let tape: Vec<_> = proposals.iter().map(|&id| id as i32).collect();
+                stream.memcpy_htod(&tape, &mut device.toks.slice_mut(pos..pos + width))?;
+            }
+        }
+        Ok(live)
+    }
+
+    /// Pipeline split with a live implant transaction: folds shard 0's staged trial after its
+    /// last launch and returns the earlier of the two shards' cutoff rows. A shard that cannot
+    /// cut contributes nothing. `gate` unchanged without a split.
+    fn split_cutoff(&mut self, gate: u32, width: usize, patch_transaction: bool) -> Result<u32> {
+        let pending = self.split_cutoff_start(width, patch_transaction)?;
+        self.split_cutoff_finish(gate, pending)
+    }
+
+    /// Queues shard 0's trial fold and its one-word readback behind the shard's last launch:
+    /// its inputs (the shard's transaction and the bus of its last crossing) are final there,
+    /// and the fold then runs before the GPU idles instead of waking it ~5 ms later. Returns
+    /// the pinned buffer to finish with; `None` without a cut.
+    fn split_cutoff_start(
+        &mut self,
+        width: usize,
+        patch_transaction: bool,
+    ) -> Result<Option<driver::ReadBack<u32>>> {
+        if !patch_transaction || !self.device.is_split() {
+            return Ok(None);
+        }
+        if !self.device.shard_ref(0).expect("split shard 0").implants.can_cut_verify() {
+            return Ok(None);
+        }
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        crate::draft::step_trace::mark("cutoff_finish");
+        let stream = self.device.shard_ref(0).expect("split shard 0").stream.clone();
+        // A pageable copy's blocking wait sleeps; the word lands in a pinned buffer instead.
+        let slot = self.device.cutoff_readback().expect("split readback slot");
+        let mut readback = match slot.borrow_mut().take() {
+            Some(readback) => readback,
+            None => driver::read_back(&stream, 1)?,
+        };
+        let first = self.device.shard(0).expect("split shard 0");
+        first.finish_verify_trial(width)?;
+        let receipt = &first.whole_decode.verify.as_ref().unwrap().receipt;
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        crate::draft::step_trace::mark("cutoff_launch");
+        stream.memcpy_dtoh(&receipt.slice(DETECTOR..DETECTOR + 1), &mut readback)?;
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        crate::draft::step_trace::mark("cutoff_copy");
+        Ok(Some(readback))
+    }
+
+    /// Waits for the readback `split_cutoff_start` queued (complete by now in a captured
+    /// trial) and returns the earlier cutoff row; parks the buffer for the next trial.
+    fn split_cutoff_finish(&mut self, gate: u32, pending: Option<driver::ReadBack<u32>>) -> Result<u32> {
+        let Some(readback) = pending else {
+            return Ok(gate);
+        };
+        readback.wait_polled()?;
+        let cutoff = unsafe { readback.completed_slice()[0] };
+        self.device
+            .cutoff_readback()
+            .expect("split readback slot")
+            .borrow_mut()
+            .replace(readback);
+        Ok(gate.min(cutoff))
+    }
+
+    fn verify_eager(&mut self, pos: usize, ids: &[u32], key: VerifyKey) -> Result<()> {
+        self.verifying = true;
+        self.verifier_journals = key.journal;
+        self.verifier_prefix = key.journal[0];
+        self.verify_patch_eager = key.patch_transaction;
+        let ids_i32: Vec<_> = ids.iter().map(|&id| id as i32).collect();
+        for shard in 0..2 {
+            if let Some(device) = self.device.shard(shard) {
+                device.stream.memcpy_htod(&ids_i32, &mut device.toks.slice_mut(pos..pos + ids.len()))?;
+            }
+        }
+        self.device.select(0);
+        self.device.dev().stage_embedding(self.model, ids)?;
+        let all_argmax = !key.head.sampled();
+        self.prefill_body(pos, ids.len(), false, None, None, &[], all_argmax)?;
+        if key.patch_transaction {
+            self.device.dev().finish_verify_trial(ids.len())?;
+        }
+        Ok(())
+    }
+
+    // Caller has already packed a valid proposal of length `key.width` (2..=WIDTH) and saved the transaction.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_graph(&mut self, pos: usize, key: VerifyKey, proposals: &[u32]) -> Result<()> {
+        let width = key.width;
+        assert!((2..=WIDTH).contains(&width));
+        let slot = width - 2;
+        self.device.select(0);
+        let stream = self.device.dev().stream.clone();
+        stream.context().bind_to_thread()?;
+        let split = self.device.is_split();
         let rebuild = {
-            let verify = self.device.whole_decode.verify.as_mut().unwrap();
-            stream.memcpy_htod(
-                metadata[..width].as_flattened(),
-                &mut verify.metadata.slice_mut(..width * 8),
-            )?;
-            self.verify_live = Some(LiveInputs {
-                metadata: driver::address(verify.metadata.device_ptr(&stream).0),
-                proposals: driver::address(verify.proposals.device_ptr(&stream).0),
-                table: driver::address(verify.table.device_ptr(&stream).0),
-                head: key.head,
-                patch_transaction: key.patch_transaction,
-            });
-            !verify.graphs[slot].as_ref().is_some_and(|(old, _)| *old == key)
+            self.verify_live = Some(self.verify_inputs(pos, width, proposals, key.head, key.patch_transaction)?);
+            let verify = self.device.shard(0).unwrap().whole_decode.verify.as_mut().unwrap();
+            if split {
+                !verify.split_graphs[slot].as_ref().is_some_and(|(old, _)| *old == key)
+            } else {
+                !verify.graphs[slot].as_ref().is_some_and(|(old, _)| *old == key)
+            }
         };
         self.verifying = true;
-        self.verifier_prefix = key.journal;
+        self.verifier_journals = key.journal;
+        self.verifier_prefix = key.journal[0];
         if rebuild {
             let started = Instant::now();
+            if split {
+                let captured = self.capture_split(|step| {
+                    step.prefill_body(0, width, false, None, None, &[], false)?;
+                    if key.patch_transaction {
+                        step.device.dev().finish_verify_trial(width)?;
+                    }
+                    Ok(())
+                });
+                match captured {
+                    Ok(Some(graph)) => {
+                        let (segments, nodes) = (graph.segments.len(), graph.segments.iter().map(|g| g.node_count()).sum::<usize>());
+                        let verify = self.device.shard(0).unwrap().whole_decode.verify.as_mut().unwrap();
+                        verify.split_graphs[slot] = Some((key, graph));
+                        verify.builds += 1;
+                        if std::env::var_os("INKSPREN_TRACE_GRAPHS").is_some() {
+                            eprintln!(
+                                "\n[inkspren] split W{width} HIP graphs: taps={} sampled={} segments={segments} nodes={nodes} build_ms={:.3} head={}",
+                                key.tapped,
+                                key.head.sampled(),
+                                started.elapsed().as_secs_f64() * 1000.,
+                                key.head.label(),
+                            );
+                        }
+                    }
+                    Ok(None) => return Err(capture_unavailable(crate::ScheduleError::VerifyGraphUnavailable {
+                        source: crate::GpuError::from(crate::ScheduleError::HipGraphCaptureEmpty),
+                    }.into())),
+                    Err(error) => return Err(capture_unavailable(error)),
+                }
+            } else {
             let captured = GraphBuilder::capture(&stream, || {
                 self.prefill_body(0, width, false, None, None, &[], false)?;
                 if key.patch_transaction {
-                    self.device.finish_verify_trial(width)?;
+                    self.device.dev().finish_verify_trial(width)?;
                 }
                 Ok(())
             })
             .and_then(|builder| {
                 let nodes = builder.node_count();
                 builder
-                    .finish((0, MoeArgs::default()), 0)
+                    .finish((0, MoeArgs::default()), 0, nodes)
                     .map(|graph| (nodes, graph))
             });
             match captured {
                 Ok((nodes, graph)) => {
-                    let verify = self.device.whole_decode.verify.as_mut().unwrap();
+                    let verify = self.device.dev().whole_decode.verify.as_mut().unwrap();
                     verify.graphs[slot] = Some((key, graph));
                     verify.builds += 1;
                     if std::env::var_os("INKSPREN_TRACE_GRAPHS").is_some() {
@@ -449,9 +592,21 @@ impl Step<'_> {
                     return Err(capture_unavailable(error));
                 }
             }
+            }
+        }
+        if split {
+            let verify = self.device.shard(0).unwrap().whole_decode.verify.as_mut().unwrap();
+            let mut graph = verify.split_graphs[slot].take().map(|(_, graph)| graph);
+            let replay = self.replay_split_graph(&mut graph);
+            let verify = self.device.shard(0).unwrap().whole_decode.verify.as_mut().unwrap();
+            verify.split_graphs[slot] = graph.map(|graph| (key, graph));
+            if replay.is_ok() {
+                verify.replays += 1;
+            }
+            return replay;
         }
         {
-            let verify = self.device.whole_decode.verify.as_mut().unwrap();
+            let verify = self.device.dev().whole_decode.verify.as_mut().unwrap();
             verify.graphs[slot].as_ref().unwrap().1.launch()?;
             verify.replays += 1;
         }
@@ -465,7 +620,7 @@ impl Step<'_> {
         let width = key.width;
         assert!((2..=WIDTH).contains(&width));
         let slot = width - 2;
-        let stream = self.device.stream.clone();
+        let stream = self.device.dev().stream.clone();
         stream.context().bind_to_thread()?;
         let metadata: [[u32; 8]; WIDTH] = std::array::from_fn(|i| {
             if i < width {
@@ -475,14 +630,14 @@ impl Step<'_> {
             }
         });
         let rebuild = {
-            let verify = self.device.whole_decode.verify.as_mut().unwrap();
+            let verify = self.device.dev().whole_decode.verify.as_mut().unwrap();
             stream.memcpy_htod(
                 metadata[..width].as_flattened(),
                 &mut verify.metadata.slice_mut(..width * 8),
             )?;
             self.verify_live = Some(LiveInputs {
-                metadata: driver::address(verify.metadata.device_ptr(&stream).0),
-                proposals: driver::address(verify.proposals.device_ptr(&stream).0),
+                metadata: [driver::address(verify.metadata.device_ptr(&stream).0), 0],
+                proposals: [driver::address(verify.proposals.device_ptr(&stream).0); 2],
                 table: driver::address(verify.table.device_ptr(&stream).0),
                 head: key.head,
                 patch_transaction: key.patch_transaction,
@@ -492,7 +647,8 @@ impl Step<'_> {
                 .is_some_and(|(old, _)| *old == key)
         };
         self.verifying = true;
-        self.verifier_prefix = key.journal;
+        self.verifier_journals = key.journal;
+        self.verifier_prefix = key.journal[0];
         if rebuild {
             let started = Instant::now();
             stream
@@ -509,7 +665,7 @@ impl Step<'_> {
                 let body = (|| -> Result<()> {
                     self.prefill_body(0, width, false, None, None, &[], false)?;
                     if key.patch_transaction {
-                        self.device.finish_verify_trial(width)?;
+                        self.device.dev().finish_verify_trial(width)?;
                     }
                     Ok(())
                 })();
@@ -517,7 +673,7 @@ impl Step<'_> {
                 let mut cap = self.paged_capture.take().unwrap();
                 body?;
                 let tail_graph = tail?;
-                cap.total_nodes += driver::graph_nodes(tail_graph)?;
+                cap.total_nodes += driver::graph_nodes(&stream, tail_graph)?;
                 cap.segments
                     .push(GraphBuilder::finish_captured(&stream, tail_graph)?);
                 Ok(cap)
@@ -527,7 +683,7 @@ impl Step<'_> {
                     let segs = cap.segments.len();
                     let cuts = cap.cuts.len();
                     let nodes = cap.total_nodes;
-                    let verify = self.device.whole_decode.verify.as_mut().unwrap();
+                    let verify = self.device.dev().whole_decode.verify.as_mut().unwrap();
                     verify.paged_graphs[slot] = Some((
                         key,
                         PagedVerifyGraph {
@@ -551,6 +707,7 @@ impl Step<'_> {
         }
         let taken = self
             .device
+            .dev()
             .whole_decode
             .verify
             .as_mut()
@@ -565,7 +722,7 @@ impl Step<'_> {
                 self.sliding = false;
                 self.arena_index = 0;
                 self.last_attn_xin = cut.xin;
-                if self.device.indexer.is_some() {
+                if self.device.dev().indexer.is_some() {
                     let (arenas, arena_stride) = self.act_rows(cut.remaining);
                     self.project_indexer_keys(
                         cut.slot,
@@ -588,7 +745,7 @@ impl Step<'_> {
             taken.1.segments[taken.1.cuts.len()].launch()?;
             Ok(())
         })();
-        let verify = self.device.whole_decode.verify.as_mut().unwrap();
+        let verify = self.device.dev().whole_decode.verify.as_mut().unwrap();
         verify.paged_graphs[slot] = Some(taken);
         if replay_res.is_ok() {
             verify.replays += 1;
@@ -603,8 +760,9 @@ impl Step<'_> {
         result: &mut [u32; DETECTOR],
         read_gate: bool,
     ) -> Result<u32> {
-        let stream = self.device.stream.clone();
-        let buffer = &self.device.whole_decode.verify.as_ref().unwrap().receipt;
+        self.device.select(super::OUTPUT_SET);
+        let stream = self.device.dev().stream.clone();
+        let buffer = &self.device.dev().whole_decode.verify.as_ref().unwrap().receipt;
         let receipt = words(driver::address(buffer.device_ptr(&stream).0));
         self.go(
             KernelId::VerifyCollect,
@@ -616,7 +774,7 @@ impl Step<'_> {
             (1, 1, 1),
             32,
         )?;
-        let buffer = &self.device.whole_decode.verify.as_ref().unwrap().receipt;
+        let buffer = &self.device.dev().whole_decode.verify.as_ref().unwrap().receipt;
         if read_gate {
             let words = stream.clone_dtoh(&buffer.slice(8..RECEIPT_WORDS))?;
             result[8..8 + width].copy_from_slice(&words[..width]);
@@ -640,8 +798,8 @@ impl Step<'_> {
                 tok_index: row as u32,
                 eps: self.model.eps,
             },
-            metadata: live.meta_at(0),
-            proposals: words(live.proposals),
+            metadata: live.meta_at(0, 0),
+            proposals: words(live.proposals[0]),
             table: words(live.table),
         };
         self.go(KernelId::VerifyEmbed, &args, (1, 1, 1), 256)
@@ -657,7 +815,7 @@ impl Step<'_> {
     ) -> Result<()> {
         let packed = ArgPack::with_verify(
             arg,
-            self.verify_live.unwrap().meta_at(0),
+            self.verify_live.unwrap().meta_at(0, self.device.index()),
             ring,
             self.verifier_prefix,
         );
@@ -766,8 +924,10 @@ impl Step<'_> {
 /// trial into `keep` accepted rows (0 restores).
 pub(crate) struct Verify {
     undo: Undo,
-    active: Option<Trial>,
+        active: Option<Trial>,
     expert_checks: u32,
+    /// Packed proposals of the current trial (host copy, mirrored to every shard).
+    proposals: [u32; WIDTH],
 }
 
 #[derive(Clone, Copy)]
@@ -813,9 +973,10 @@ impl Checked {
                 // chronological rows. Project only the row the walk reached.
                 let ar = e.arena;
                 let row = self.width - 1 - row;
-                let mut step = Step::new(&e.model, &mut e.device, &e.cache, ar, e.prefill);
+                let mut step = Step::new(&e.model, &mut e.device, e.split.as_mut(), &e.cache, ar, e.prefill);
                 step.weight = super::OUTPUT_SET;
-                step.device.bind(step.model, step.weight)?;
+                step.device.select(super::OUTPUT_SET);
+                step.device.dev().bind(step.model, step.weight)?;
                 step.project_mixed_head(ar.rows(row..row + 1).start as u32 + ar.fout)?;
                 e.sample(sampler)
             }
@@ -823,6 +984,10 @@ impl Checked {
     }
 
     pub(crate) fn diag_finish_step(&self, e: &mut Engine, eos: u32) -> Result<()> {
+        // The diagnostic reads the head's arena rows on the single device.
+        if e.split.is_some() {
+            return Ok(());
+        }
         if !e.device.loop_diag.as_ref().is_some_and(|d| d.is_active()) {
             return Ok(());
         }
@@ -834,9 +999,9 @@ impl Checked {
                 logits.at(0) as usize
             }
             VerifyHead::Greedy | VerifyHead::Sampled => {
-                let mut step = Step::new(&e.model, &mut e.device, &e.cache, ar, e.prefill);
+                let mut step = Step::new(&e.model, &mut e.device, e.split.as_mut(), &e.cache, ar, e.prefill);
                 step.weight = super::OUTPUT_SET;
-                step.device.bind(step.model, step.weight)?;
+                step.device.dev().bind(step.model, step.weight)?;
                 step.project_mixed_head(fout_off as u32)?;
                 ar.logits as usize
             }
@@ -886,9 +1051,10 @@ impl Checked {
             VerifyHead::Sampled => {
                 let ar = e.arena;
                 let row = self.width - 1 - row;
-                let mut step = Step::new(&e.model, &mut e.device, &e.cache, ar, e.prefill);
+                let mut step = Step::new(&e.model, &mut e.device, e.split.as_mut(), &e.cache, ar, e.prefill);
                 step.weight = super::OUTPUT_SET;
-                step.device.bind(step.model, step.weight)?;
+                step.device.select(super::OUTPUT_SET);
+                step.device.dev().bind(step.model, step.weight)?;
                 step.project_mixed_head(ar.rows(row..row + 1).start as u32 + ar.fout)?;
                 e.verify_draft_at(sampler, ar.logits, draft_tok, draft_dist)
             }
@@ -903,26 +1069,33 @@ impl Verify {
         // fresh journal. `release_verify` remains the controller's orderly path.
         e.device.drop_verify_graph()?;
         e.device.load_speculation(e.cache.encoding())?;
-        e.device.load_verify_graph(&e.model, WIDTH, e.cache.encoding())?;
+        let encoding = e.cache.encoding();
+        e.device.load_verify_graph(&e.model, WIDTH, encoding, true)?;
+        // A split's head shard runs the verifier's pack, head and trial kernels too.
+        let split = e.split.is_some();
+        let tail = match e.split.as_mut() {
+            Some(split) => &mut split.device,
+            None => &mut e.device,
+        };
+        tail.load_speculation(encoding)?;
+        tail.load_verify_graph(&e.model, WIDTH, encoding, !split)?;
         let cs_words = e.device.speculation_cs().len();
-        let undo = Undo::new(&e.device.stream, &e.cache, cs_words)?;
+        let undo = Undo::new(e, &e.cache, cs_words)?;
         Ok(Self {
             undo,
             active: None,
             expert_checks: 0,
+            proposals: [0; WIDTH],
         })
     }
 
     #[cfg(feature = "serve")]
     pub(crate) fn for_sequence(e: &Engine, cache: &super::super::Geometry) -> Result<Self> {
         Ok(Self {
-            undo: Undo::new(
-                &e.device.stream,
-                cache,
-                e.device.sequence_cs_bytes() / size_of::<f32>(),
-            )?,
+            undo: Undo::new(e, cache, e.device.sequence_cs_bytes() / size_of::<f32>())?,
             active: None,
             expert_checks: 0,
+            proposals: [0; WIDTH],
         })
     }
 
@@ -966,6 +1139,8 @@ impl Verify {
         assert!(self.active.is_none() && (1..=WIDTH).contains(&limit));
         e.check_position(pos + limit)?;
         e.prepare_range(pos, pos + limit)?;
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        crate::draft::step_trace::mark("prep");
         let limit = if e.pager.as_ref().is_some_and(|p| p.wht.is_some()) {
             // Keep the selected far set identical to the row's own causal set.
             // The next trial may start at that far frontier; it need not be scalar.
@@ -975,9 +1150,12 @@ impl Verify {
         };
         e.reserve_token_tape(pos + limit)?;
         let arena = e.device.prefill_geometry(e.arena, e.prefill_width).0;
-        let (mut receipt, parsed_conf) =
-            Step::new(&e.model, &mut e.device, &e.cache, arena, e.prefill)
+        let (mut receipt, parsed_conf, proposals) =
+            Step::new(&e.model, &mut e.device, e.split.as_mut(), &e.cache, arena, e.prefill)
                 .verify_proposals(rows, conf, root, eos, limit)?;
+        self.proposals = proposals;
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        crate::draft::step_trace::mark("pack_wait");
         let valid_cap = receipt[7] as usize;
         assert!((1..=limit).contains(&valid_cap));
         let width = choose_width(valid_cap, parsed_conf).clamp(1, valid_cap);
@@ -1021,6 +1199,8 @@ impl Verify {
             return Err(error);
         }
         self.active = Some(trial);
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        crate::draft::step_trace::mark("save");
         match self.trial(e, root, sampled, &mut receipt) {
             Ok((head, gate)) => {
                 let safe_rows = gate as usize;
@@ -1065,8 +1245,13 @@ impl Verify {
         correction: Option<u32>,
     ) -> Result<()> {
         self.commit(e, pos, keep)?;
-        if keep != 0 && e.device.implants.has_verify_transaction() {
-            e.device.publish_verify_trial(keep)?;
+            if keep != 0 {
+            e.each_shard(|device| {
+                if device.implants.has_verify_transaction() {
+                    return device.publish_verify_trial(keep);
+                }
+                Ok(())
+            })?;
         }
         if let Some(id) = correction {
             e.set_tokens(pos + keep, &[id])?;
@@ -1086,6 +1271,8 @@ impl Verify {
         if keep < trial.width {
             self.undo.restore(e, trial, keep)?;
         }
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        crate::draft::step_trace::mark("restore");
         Ok(())
     }
 
@@ -1097,19 +1284,18 @@ impl Verify {
         receipt: &mut [u32; DETECTOR],
     ) -> Result<(VerifyHead, u32)> {
         let Trial { pos, width, pager } = self.active.unwrap();
-        let stream = e.device.stream.clone();
-        let (ptr, _write) = self.undo.row0.device_ptr_mut(&stream);
-        let [lo, hi] = pointer_words(ptr as u64);
+        let journal = self.undo.journal(e)?;
         let arena = e.device.prefill_geometry(e.arena, e.prefill_width).0;
         let tapped = e.device.draft_capacity().is_some();
         let patch_transaction = e.device.implants.has_verify_transaction();
         let can_graph = (2..=WIDTH).contains(&width)
             && pos % EXT + width <= e.cache.capacities_now()[0]
-            && e.device.can_capture_whole_decode();
+            && e.device.can_capture_whole_decode()
+            && e.tail_ref().can_capture_whole_decode();
         let dense_graph = can_graph && matches!(pager, TrialPager::Dense);
         let paged_graph = can_graph && !matches!(pager, TrialPager::Dense);
         let key = VerifyKey {
-            journal: [lo, hi, 0],
+            journal,
             width,
             tapped,
             head: VerifyHead::new(sampled, None),
@@ -1117,7 +1303,7 @@ impl Verify {
         };
         assert!(!sampled || tapped);
         if dense_graph || paged_graph {
-            let mut step = Step::new(&e.model, &mut e.device, &e.cache, arena, e.prefill);
+            let mut step = Step::new(&e.model, &mut e.device, e.split.as_mut(), &e.cache, arena, e.prefill);
             if paged_graph {
                 step.use_pager(e.pager.as_mut());
             }
@@ -1126,34 +1312,46 @@ impl Verify {
             }
             let head = VerifyHead::new(sampled, step.verify_head_scratch(width));
             let res = if dense_graph {
-                step.verify_graph(pos, VerifyKey { head, ..key })
+                step.verify_graph(pos, VerifyKey { head, ..key }, &self.proposals[..width])
             } else {
                 step.verify_paged_graph(pos, VerifyKey { head, ..key })
             };
             match res {
                 Ok(()) => {
-                    let read_gate = step.device.implants.can_cut_verify();
+                    let pending = step.split_cutoff_start(width, key.patch_transaction)?;
+                    #[cfg(all(feature = "rocm", feature = "iq3"))]
+                    crate::draft::step_trace::mark("verify");
+                    let read_gate = step.device.dev_ref().implants.can_cut_verify();
                     let gate = if !sampled {
                         step.verify_collect(pos, width, receipt, read_gate)?
                     } else if read_gate {
-                        let buffer = &step.device.whole_decode.verify.as_ref().unwrap().receipt;
-                        stream.clone_dtoh(&buffer.slice(DETECTOR..DETECTOR + 1))?[0]
+                        step.device.select(super::OUTPUT_SET);
+                        let buffer = &step.device.dev_ref().whole_decode.verify.as_ref().unwrap().receipt;
+                        step.device.dev_ref().stream.clone().clone_dtoh(&buffer.slice(DETECTOR..DETECTOR + 1))?[0]
                     } else {
                         width as u32
                     };
+                    #[cfg(all(feature = "rocm", feature = "iq3"))]
+                    crate::draft::step_trace::mark("collect");
+                    let gate = step.split_cutoff_finish(gate, pending)?;
                     self.expert_checks = self.expert_checks.wrapping_add(1);
                     if self.expert_checks == 1 || self.expert_checks.is_multiple_of(16) {
-                        step.device.check_experts()?;
+                        step.device.dev().check_experts()?;
                     }
+                    #[cfg(all(feature = "rocm", feature = "iq3"))]
+                    crate::draft::step_trace::mark("cutoff");
                     return Ok((head, gate));
                 }
                 Err(error) if error.is_verify_graph_unavailable() => {
-                    step.device.stream.synchronize()?;
+                    step.device.shard(0).unwrap().stream.synchronize()?;
+                    if step.device.is_split() {
+                        step.device.shard(1).unwrap().stream.synchronize()?;
+                    }
                 }
                 Err(error) => return Err(error),
             }
         }
-        let mut step = Step::new(&e.model, &mut e.device, &e.cache, arena, e.prefill);
+        let mut step = Step::new(&e.model, &mut e.device, e.split.as_mut(), &e.cache, arena, e.prefill);
         step.use_pager(e.pager.as_mut());
         if tapped {
             step.enable_draft_taps(width);
@@ -1161,25 +1359,46 @@ impl Verify {
         let mut ids = [root; WIDTH];
         ids[1..width].copy_from_slice(&receipt[..width - 1]);
         step.verify_eager(pos, &ids[..width], key)?;
-        let read_gate = step.device.implants.can_cut_verify();
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        crate::draft::step_trace::mark("verify_eager");
+        let read_gate = step.device.tail_ref().implants.can_cut_verify();
         let gate = if !sampled {
             step.verify_collect(pos, width, receipt, read_gate)?
         } else if read_gate {
-            let buffer = &step.device.whole_decode.verify.as_ref().unwrap().receipt;
-            stream.clone_dtoh(&buffer.slice(DETECTOR..DETECTOR + 1))?[0]
+            step.device.select(super::OUTPUT_SET);
+            let buffer = &step.device.dev_ref().whole_decode.verify.as_ref().unwrap().receipt;
+            step.device.dev_ref().stream.clone().clone_dtoh(&buffer.slice(DETECTOR..DETECTOR + 1))?[0]
         } else {
             width as u32
         };
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        crate::draft::step_trace::mark("collect");
+        let gate = step.split_cutoff(gate, width, key.patch_transaction)?;
         self.expert_checks = self.expert_checks.wrapping_add(1);
         if self.expert_checks == 1 || self.expert_checks.is_multiple_of(16) {
-            step.device.check_experts()?;
+            step.device.dev().check_experts()?;
         }
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        crate::draft::step_trace::mark("cutoff");
         Ok((key.head, gate))
     }
 }
 
-// Only the physical rows touched by <=WIDTH inputs and the fixed conv/tape state.
+// Only the physical rows touched by <=WIDTH inputs and the fixed conv/tape state, one
+// journal per shard: each saves the KV, conv state and token tape that shard owns.
 struct Undo {
+    shards: Vec<UndoShard>,
+}
+
+/// KV planes, capacities and vector words a trial's undo copies are shaped by.
+type UndoShape = ([crate::cache::PrefixPlane; 2], [usize; 2], usize);
+
+fn undo_shape(cache: &Geometry) -> UndoShape {
+    (cache.prefix_planes(0, 0), cache.capacities_now(), cache.encoding().vector_words())
+}
+
+#[allow(dead_code)]
+struct UndoShard {
     swa: driver::Buffer<u16>,
     full: driver::Buffer<u16>,
     cs: driver::Buffer<f32>,
@@ -1188,36 +1407,69 @@ struct Undo {
 }
 
 impl Undo {
-    fn new(
-        stream: &std::sync::Arc<driver::Stream>,
-        cache: &super::super::Geometry,
-        cs_words: usize,
-    ) -> Result<Self> {
+    fn new(e: &Engine, cache: &super::super::Geometry, cs_words: usize) -> Result<Self> {
         let [swa, full] = cache.prefix_planes(0, 0);
         let vector = cache.encoding().vector_words();
-        Ok(Self {
-            swa: stream.alloc_zeros(swa.heads * WIDTH * vector)?,
-            full: stream.alloc_zeros(full.heads * WIDTH * vector)?,
-            cs: stream.alloc_zeros(cs_words)?,
-            row0: stream.alloc_zeros((cs_words / 3) * JOURNAL_SLOTS)?,
-            toks: stream.alloc_zeros(WIDTH + 1)?,
-        })
+        let mut shards = Vec::new();
+        for index in 0..2 {
+            let Some(device) = e.shard_ref(index) else {
+                break;
+            };
+            let stream = &device.stream;
+            shards.push(UndoShard {
+                swa: stream.alloc_zeros(swa.heads * WIDTH * vector)?,
+                full: stream.alloc_zeros(full.heads * WIDTH * vector)?,
+                cs: stream.alloc_zeros(cs_words)?,
+                row0: stream.alloc_zeros((cs_words / 3) * JOURNAL_SLOTS)?,
+                toks: stream.alloc_zeros(WIDTH + 1)?,
+            });
+        }
+        Ok(Self { shards })
+    }
+
+    /// Per shard, the `[row0 lo, row0 hi, 0]` conv journal prefix its trial kernels take.
+    fn journal(&self, e: &Engine) -> Result<[[u32; 3]; 2]> {
+        let mut journal = [[0; 3]; 2];
+        for (index, shard) in self.shards.iter().enumerate() {
+            let stream = e.shard_ref(index).expect("journal shard").stream.clone();
+            let (ptr, _read) = shard.row0.device_ptr(&stream);
+            let [lo, hi] = pointer_words(ptr as u64);
+            journal[index] = [lo, hi, 0];
+        }
+        Ok(journal)
     }
 
     fn save(&mut self, e: &mut Engine, trial: Trial) -> Result<()> {
+        let shape = undo_shape(&e.cache);
+        for index in 0..self.shards.len() {
+            let device = e.shard_mut(index).expect("undo shard");
+            self.shards[index].save(device, &shape, trial)?;
+        }
+        Ok(())
+    }
+
+    fn restore(&self, e: &mut Engine, trial: Trial, keep: usize) -> Result<()> {
+        let shape = undo_shape(&e.cache);
+        for index in 0..self.shards.len() {
+            let device = e.shard_mut(index).expect("undo shard");
+            self.shards[index].restore(device, &shape, trial, keep)?;
+        }
+        Ok(())
+    }
+}
+
+impl UndoShard {
+    fn save(&mut self, device: &mut Device, (planes, caps, vector): &UndoShape, trial: Trial) -> Result<()> {
         let Trial { pos, width, pager } = trial;
-        let planes = e.cache.prefix_planes(0, 0);
-        let caps = e.cache.capacities_now();
-        let vector = e.cache.encoding().vector_words();
         let dense = matches!(pager, TrialPager::Dense | TrialPager::Recent);
         for index in 0..if dense { 2 } else { 1 } {
             for (physical, relative, count) in physical_window(pos, 0..width, caps[index]) {
                 let (src_ptr, dst_ptr) = {
-                    let stream = &e.device.stream;
+                    let stream = &device.stream;
                     let source = if index == 0 {
-                        e.device.swa.buffer()
+                        device.swa.buffer()
                     } else {
-                        e.device.full.buffer()
+                        device.full.buffer()
                     };
                     let saved = if index == 0 { &mut self.swa } else { &mut self.full };
                     let src_at = physical * vector;
@@ -1233,7 +1485,7 @@ impl Undo {
                     )
                 };
                 pitched_kernel(
-                    e,
+                    device,
                     src_ptr,
                     planes[index].pitch,
                     dst_ptr,
@@ -1243,37 +1495,34 @@ impl Undo {
                 )?;
             }
         }
-        let stream = &e.device.stream;
+        let stream = device.stream.clone();
         stream.memcpy_dtod(
-            &e.device.toks.slice(pos..=pos + width),
+            &device.toks.slice(pos..=pos + width),
             &mut self.toks.slice_mut(..=width),
         )?;
         let stream = stream.clone();
-        stream.memcpy_dtod(e.device.speculation_cs(), &mut self.cs)?;
+        stream.memcpy_dtod(device.speculation_cs(), &mut self.cs)?;
         Ok(())
     }
 
-    fn restore(&self, e: &mut Engine, trial: Trial, keep: usize) -> Result<()> {
+    fn restore(&self, device: &mut Device, (planes, caps, vector): &UndoShape, trial: Trial, keep: usize) -> Result<()> {
         let Trial { pos, width, pager } = trial;
         if keep == 0 {
-            let stream = e.device.stream.clone();
-            stream.memcpy_dtod(&self.cs, e.device.speculation_cs())?;
+            let stream = device.stream.clone();
+            stream.memcpy_dtod(&self.cs, device.speculation_cs())?;
         } else {
-            self.restore_conv(e, width, keep)?;
+            self.restore_conv(device, width, keep)?;
         }
-        let planes = e.cache.prefix_planes(0, 0);
-        let caps = e.cache.capacities_now();
-        let vector = e.cache.encoding().vector_words();
         let dense = matches!(pager, TrialPager::Dense | TrialPager::Recent);
         for index in 0..if dense { 2 } else { 1 } {
             for (physical, relative, count) in physical_window(pos, keep..width, caps[index]) {
                 let (src_ptr, dst_ptr) = {
-                    let stream = &e.device.stream;
+                    let stream = &device.stream;
                     let saved = if index == 0 { &self.swa } else { &self.full };
                     let target = if index == 0 {
-                        e.device.swa.buffer_mut()
+                        device.swa.buffer_mut()
                     } else {
-                        e.device.full.buffer_mut()
+                        device.full.buffer_mut()
                     };
                     let src_at = relative * vector;
                     let dst_at = physical * vector;
@@ -1288,7 +1537,7 @@ impl Undo {
                     )
                 };
                 pitched_kernel(
-                    e,
+                    device,
                     src_ptr,
                     WIDTH * vector,
                     dst_ptr,
@@ -1298,24 +1547,24 @@ impl Undo {
                 )?;
             }
         }
-        let stream = &e.device.stream;
+        let stream = &device.stream;
         // Keep the accepted input IDs and the one pending correction slot.
         // All subsequent work runs on this same stream, so no host synchronize is needed here.
         let first = if keep == 0 { 0 } else { keep + 1 };
         stream.memcpy_dtod(
             &self.toks.slice(first..=width),
-            &mut e.device.toks.slice_mut(pos + first..=pos + width),
+            &mut device.toks.slice_mut(pos + first..=pos + width),
         )?;
         Ok(())
     }
 
-    fn restore_conv(&self, e: &mut Engine, rows: usize, keep: usize) -> Result<()> {
+    fn restore_conv(&self, device: &mut Device, rows: usize, keep: usize) -> Result<()> {
         #[repr(C)]
         #[derive(Clone, Copy)]
         struct Restore([u32; 4]);
         unsafe impl Argument for Restore {}
         assert!((1..rows).contains(&keep));
-        let stream = e.device.stream.clone();
+        let stream = device.stream.clone();
         let channels = self.cs.len() / 3;
         let (original, _read) = self.cs.device_ptr(&stream);
         let (row0, _journal) = self.row0.device_ptr(&stream);
@@ -1325,7 +1574,7 @@ impl Undo {
             &Restore([channels as u32, o_lo, o_hi, rows as u32]),
             [j_lo, j_hi, keep as u32],
         );
-        e.device.dispatch(
+        device.dispatch(
             KernelId::CommitConvPrefix,
             &args,
             LaunchConfig {
@@ -1333,7 +1582,7 @@ impl Undo {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             },
-            0,
+            device.housekeeping_weight(),
             false,
             0..1,
         )?;
@@ -1391,7 +1640,7 @@ fn undo_rows_wrap_after_the_accepted_prefix() {
 }
 
 fn pitched_kernel(
-    e: &mut Engine,
+    device: &mut Device,
     src_addr: u64,
     src_pitch: usize,
     dst_addr: u64,
@@ -1424,7 +1673,7 @@ fn pitched_kernel(
         width: width as u32,
         planes: planes as u32,
     }]);
-    e.device.dispatch(
+    device.dispatch(
         KernelId::Copy2dU16,
         &args,
         LaunchConfig {
@@ -1432,7 +1681,7 @@ fn pitched_kernel(
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         },
-        0,
+        device.housekeeping_weight(),
         false,
         0..1,
     )
@@ -1503,9 +1752,9 @@ fn sampled_w4_head_matches_scalar_bits_and_continuation() -> std::result::Result
         let batch = e.device.read_logits(src, e.model.n_vocab)?;
         let ar = e.arena;
         let physical = physical_row(row, WIDTH);
-        let mut step = Step::new(&e.model, &mut e.device, &e.cache, ar, e.prefill);
+        let mut step = Step::new(&e.model, &mut e.device, e.split.as_mut(), &e.cache, ar, e.prefill);
         step.weight = super::OUTPUT_SET;
-        step.device.bind(step.model, step.weight)?;
+        step.device.dev().bind(step.model, step.weight)?;
         step.project_mixed_head(ar.rows(physical..physical + 1).start as u32 + ar.fout)?;
         let scalar = e.logits()?;
         assert!(batch.iter().zip(&scalar).all(|(a, b)| a.to_bits() == b.to_bits()),

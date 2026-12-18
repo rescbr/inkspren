@@ -153,7 +153,12 @@ impl Engine {
         if cancelled() {
             return Ok(None);
         }
-        let dense = self.device.capture_prefix_at(&self.cache, shape)?;
+        let mut dense = self.device.capture_prefix_at(&self.cache, shape)?;
+        // A split holds each visit's rows on its own shard: fold shard 1's half in.
+        if let Some(second) = self.split.as_ref() {
+            let replica = second.device.capture_prefix_at(&self.cache, shape)?;
+            dense.merge_replica(&replica, &self.cache);
+        }
         if cancelled() {
             return Ok(None);
         }
@@ -296,6 +301,21 @@ impl Engine {
         let total = self.checkpoint_size(shape.pos);
         let page_bytes = tail_range(visits, rows, encoding).start * size_of::<u16>();
         let dense_bytes = total - page_bytes;
+        // Each shard takes the same image: only its own visits' rows are ever read.
+        let replica = |engine: &mut Self| -> Result<bool> {
+            match engine.split.as_mut() {
+                None => Ok(true),
+                Some(split) => match source {
+                    Restore::Ram(state) => {
+                        split.device.restore_prefix_state(&engine.cache, &state.dense)?;
+                        Ok(true)
+                    }
+                    Restore::Disk(file) => {
+                        split.device.restore_parked_prefix(&engine.cache, shape, file, cancelled)
+                    }
+                },
+            }
+        };
         match source {
             Restore::Ram(state) => self
                 .device
@@ -305,6 +325,7 @@ impl Engine {
                     || !self
                         .device
                         .restore_parked_prefix(&self.cache, shape, file, cancelled)?
+                    || !replica(self)?
                 {
                     return Ok(if cancelled() {
                         Restored::Cancelled

@@ -62,11 +62,11 @@ pub(crate) fn acknowledge_oom(ctx: &Context) -> Result<(), Error> {
     ctx.check_err()
 }
 
-pub(crate) fn malloc_sync(bytes: usize) -> std::result::Result<u64, Error> {
+pub(crate) fn malloc_sync(_ctx: &Context, bytes: usize) -> std::result::Result<u64, Error> {
     unsafe { result::malloc_sync(bytes) }
 }
 
-pub(crate) fn free_sync(raw: u64) -> std::result::Result<(), Error> {
+pub(crate) fn free_sync(_ctx: &Context, raw: u64) -> std::result::Result<(), Error> {
     unsafe { result::free_sync(raw) }
 }
 
@@ -175,6 +175,15 @@ pub(crate) fn device_free(ctx: &Context, _sysfs: &Path) -> crate::Result<(usize,
     Ok((free, free))
 }
 
+/// The pipeline split is ROCm-only: always the single-device path on CUDA.
+pub(crate) fn split_devices() -> crate::Result<Option<[usize; 2]>> {
+    Ok(None)
+}
+
+pub(crate) fn free_vram_of(_ordinal: usize) -> Option<u64> {
+    None
+}
+
 pub(crate) fn available_vram_bytes() -> Option<u64> {
     let ordinal = device_ordinal().ok()?;
     let ctx = Context::new(ordinal).ok()?;
@@ -197,7 +206,7 @@ pub(crate) type RawGraph = sys::CUgraph;
 pub(crate) type RawGraphExec = sys::CUgraphExec;
 pub(crate) type RawGraphNode = sys::CUgraphNode;
 
-pub(crate) fn new_graph() -> Result<RawGraph, Error> {
+pub(crate) fn new_graph(_stream: &Stream) -> Result<RawGraph, Error> {
     let mut graph = std::ptr::null_mut();
     unsafe {
         sys::cuGraphCreate(&mut graph, 0).result()?;
@@ -206,6 +215,7 @@ pub(crate) fn new_graph() -> Result<RawGraph, Error> {
 }
 
 pub(crate) unsafe fn add_graph_node(
+    _stream: &Stream,
     graph: RawGraph,
     prev: &[RawGraphNode],
     function: &Function,
@@ -235,7 +245,10 @@ pub(crate) unsafe fn add_graph_node(
     Ok(out)
 }
 
-pub(crate) unsafe fn instantiate_graph(graph: RawGraph) -> Result<RawGraphExec, Error> {
+pub(crate) unsafe fn instantiate_graph(
+    _stream: &Stream,
+    graph: RawGraph,
+) -> Result<RawGraphExec, Error> {
     let mut exec = std::ptr::null_mut();
     unsafe {
         sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0).result()?;
@@ -249,10 +262,10 @@ pub(crate) unsafe fn launch_graph(
 ) -> Result<(), Error> {
     unsafe { result::graph::launch(exec, stream.cu_stream()) }
 }
-pub(crate) unsafe fn destroy_graph(graph: RawGraph) -> Result<(), Error> {
+pub(crate) unsafe fn destroy_graph(_ctx: &Context, graph: RawGraph) -> Result<(), Error> {
     unsafe { result::graph::destroy(graph) }
 }
-pub(crate) unsafe fn destroy_graph_exec(exec: RawGraphExec) -> Result<(), Error> {
+pub(crate) unsafe fn destroy_graph_exec(_ctx: &Context, exec: RawGraphExec) -> Result<(), Error> {
     unsafe { result::graph::exec_destroy(exec) }
 }
 

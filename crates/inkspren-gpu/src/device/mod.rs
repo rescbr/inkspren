@@ -16,6 +16,7 @@ use super::model::FF;
 use super::prefill::PrefillPolicy;
 use super::kernel::Kernels;
 use super::{abi::ArgPack, reload, Result};
+use inkspren_core::traversal::shard_of;
 #[cfg(feature = "iq3")]
 use super::{
     iq3_dispatch::{ExpertRows, PostOffsets, stack_span},
@@ -335,6 +336,23 @@ impl WeightCache {
     }
 }
 
+/// Which weight sets a `Device` holds: the whole model, or only the layers whose
+/// `shard_of(layer)` is this shard's index.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Owner {
+    Whole,
+    Shard(usize),
+}
+
+impl Owner {
+    pub fn owns(self, set: usize) -> bool {
+        match self {
+            Self::Whole => true,
+            Self::Shard(shard) => shard_of(set) == shard,
+        }
+    }
+}
+
 enum WeightStorage {
     Q4(Box<WeightCache>),
     #[cfg(feature = "iq3")]
@@ -465,6 +483,7 @@ fn load_iq3(
     #[cfg(all(feature = "rocm", feature = "iq3"))] api: Option<BridgeApi>,
     sparse: &inkspren_core::runtime::SparseOptions,
     headroom: impl FnOnce() -> Result<usize>,
+    owner: Owner,
 ) -> Result<WeightStorage> {
     let width = prefill.width();
     let backend = Box::new(match mode {
@@ -500,7 +519,7 @@ fn load_iq3(
     let mut total = 0;
     let mut sets = Vec::with_capacity(model.weights.len());
     for (index, set) in model.weights.iter().enumerate() {
-        if index == EMBED_SET {
+        if index == EMBED_SET || !owner.owns(index) {
             sets.push(None);
             continue;
         }
@@ -533,13 +552,17 @@ fn load_iq3(
         .transpose()?
         .map(Box::new);
     let quant = if model.uses_mixed_iq() { "IQ2" } else { "IQ3" };
+    let scope = match owner {
+        Owner::Whole => String::new(),
+        Owner::Shard(shard) => format!(" on shard {shard} (GPU {})", stream.context().ordinal()),
+    };
     if let Some(spill) = &spill {
         let cold: Vec<_> = (0..super::model::N_PHYS)
             .filter(|&id| spill.cold(id))
             .collect();
-        eprintln!("[inkspren] {total} packed {quant} weight bytes resident, cold expert banks {cold:?}, {} shared stage bytes; input embedding in RAM", spill.bytes());
+        eprintln!("[inkspren] {total} packed {quant} weight bytes resident{scope}, cold expert banks {cold:?}, {} shared stage bytes; input embedding in RAM", spill.bytes());
     } else {
-        eprintln!("[inkspren] {total} packed {quant} weight bytes resident, no staging; input embedding in RAM");
+        eprintln!("[inkspren] {total} packed {quant} weight bytes resident{scope}, no staging; input embedding in RAM");
     }
     // Placement::plan already bound the guarded spans for cold banks. Their
     // resident buffers contain only the dense prefix, not either expert stack.
@@ -629,7 +652,7 @@ pub(super) struct Device {
     pub(super) full: DenseKv,
     cs: Buffer<f32>,
     pub toks: Buffer<i32>,
-    selection: Selection,
+    selection: Option<Selection>,
     #[cfg(feature = "serve")]
     live_device_capacity: Option<(usize, usize)>,
     #[cfg(feature = "serve")]
@@ -651,10 +674,20 @@ pub(super) struct SequenceBuffers {
     full: DenseKv,
     cs: Buffer<f32>,
     toks: Buffer<i32>,
+    /// Shard 1 twin of this state in a pipeline split: swapped with shard 1's device
+    /// alongside the primary, so a request owns its KV, `cs`, `toks` and tap lease on both
+    /// shards. `None` without a split.
+    pub(super) replica: Option<Box<SequenceBuffers>>,
 }
 
 #[cfg(feature = "serve")]
 impl SequenceBuffers {
+    /// Device bytes of this state on every shard that holds a copy (the primary and, in a
+    /// pipeline split, the replica).
+    pub(super) fn all_bytes(&self) -> usize {
+        self.bytes() + self.replica.as_ref().map_or(0, |replica| replica.bytes())
+    }
+
     pub(super) fn graph_count(&self) -> usize {
         self.decode_graphs
             .as_ref()
@@ -728,8 +761,10 @@ impl Device {
                 .ok_or(crate::CacheError::AllocationFailed { buffer: "sequence full KV" })?,
             cs: self.stream.alloc_zeros(self.cs.len())?,
             toks: self.stream.alloc_zeros(tokens)?,
+            replica: None,
         })
     }
+
 
     pub(super) fn enter_sequence_mode(&mut self) -> Result<()> {
         self.stream.synchronize()?;
@@ -747,6 +782,33 @@ impl Device {
 
     pub(super) fn serve_graphs_enabled(&mut self, enabled: bool) {
         self.serve_graphs_enabled = enabled;
+    }
+
+    /// Copies the live growth limits of shard `other` onto this shard (a split replica).
+    #[cfg(feature = "serve")]
+    pub(super) fn live_capacity_from(&mut self, other: &Device) {
+        self.live_device_capacity = other.live_device_capacity;
+        self.live_packed_capacity = other.live_packed_capacity;
+    }
+
+    /// Turns `buffers`, allocated by this shard, into a per-sequence replica: the same
+    /// `whole_decode` switches as the primary's, a private verifier table when the shard
+    /// holds one, and its own empty per-slot graph list.
+    #[cfg(feature = "serve")]
+    pub(super) fn sequence_replica(&self, buffers: &mut SequenceBuffers) {
+        buffers.decode_graphs = self
+            .decode_graphs
+            .as_ref()
+            .map(|_| Box::new(std::array::from_fn(|_| None)));
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        {
+            buffers.whole.enabled = self.whole_decode.enabled;
+            buffers.whole.verify = self
+                .whole_decode
+                .verify
+                .as_ref()
+                .map(|verify| verify.for_sequence(&self.stream).expect("sequence verifier table"));
+        }
     }
 
     pub(super) fn has_wide_prefill(&self) -> bool {
@@ -837,6 +899,87 @@ impl Device {
         placement: reload::Placement<'_>,
         sparse: &inkspren_core::runtime::SparseOptions,
     ) -> Result<Self> {
+        Self::build(
+            model,
+            ordinal,
+            arena,
+            cs,
+            kv,
+            encoding,
+            kv_workspace_bytes,
+            prefill,
+            placement,
+            sparse,
+            Owner::Whole,
+            None,
+        )
+    }
+
+    /// Opens one shard of the pipeline split: the construction of [`Self::new_with_sparse`] on
+    /// `pair`'s context and stream of shard `shard`, holding only the weight sets that shard
+    /// owns. Binds the thread to this shard's device; prints its resident bytes and free VRAM.
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_shard(
+        model: &RuntimeModel,
+        arena: Arena,
+        cs: usize,
+        kv: [usize; 2],
+        encoding: Encoding,
+        kv_workspace_bytes: usize,
+        prefill: PrefillPolicy,
+        sparse: &inkspren_core::runtime::SparseOptions,
+        shard: usize,
+        pair: &crate::driver::ShardPair,
+    ) -> Result<Self> {
+        if !model.uses_packed_iq() {
+            return Err(crate::ScheduleError::UnsupportedOption {
+                option: "INK_ROCM_DEVICES",
+                requirement: "the pipeline split loads IQ3 checkpoints only (Q4 arrives later)",
+            }
+            .into());
+        }
+        let device = Self::build(
+            model,
+            pair.ctx[shard].ordinal(),
+            arena,
+            cs,
+            kv,
+            encoding,
+            kv_workspace_bytes,
+            prefill,
+            reload::Placement::Untracked,
+            sparse,
+            Owner::Shard(shard),
+            Some(pair),
+        )?;
+        let (_, resident, stage, tile) = device.weight_report();
+        eprintln!(
+            "[inkspren] shard {shard} (GPU {}): {resident} B resident weights, {stage} B expert stage, {tile} B embedding tile, {} B pb, {} B KV+cs+toks, {} B free VRAM",
+            device.ctx.ordinal(),
+            device.pb.len(),
+            device.swa.buffer().num_bytes() + device.full.buffer().num_bytes()
+                + device.cs.num_bytes() + device.toks.num_bytes(),
+            crate::driver::device_free_vram(&device.ctx).unwrap_or(0),
+        );
+        Ok(device)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        model: &RuntimeModel,
+        ordinal: usize,
+        arena: Arena,
+        cs: usize,
+        kv: [usize; 2],
+        encoding: Encoding,
+        kv_workspace_bytes: usize,
+        prefill: PrefillPolicy,
+        placement: reload::Placement<'_>,
+        sparse: &inkspren_core::runtime::SparseOptions,
+        owner: Owner,
+        pair: Option<&crate::driver::ShardPair>,
+    ) -> Result<Self> {
         #[cfg(feature = "iq3")]
         let iq3_mode = if model.uses_packed_iq() {
             Iq3Mode::parse(std::env::var_os("INK_IQ3_EXPERTS").as_deref())?
@@ -856,12 +999,22 @@ impl Device {
             })
             .transpose()?;
         let prefill_width = prefill.width();
-        let ctx = crate::driver::new_context(ordinal)?;
+        let shard = match owner {
+            Owner::Whole => None,
+            Owner::Shard(shard) => Some(shard),
+        };
+        let ctx = match (pair, shard) {
+            (Some(pair), Some(shard)) => Arc::clone(&pair.ctx[shard]),
+            _ => crate::driver::new_context(ordinal)?,
+        };
         let sysfs = crate::driver::validate_device(&ctx)?;
         let has_wmma = crate::driver::has_wmma(&ctx);
         let reload_key = placement.plan(model, &sysfs)?;
         let previous = placement.previous(reload_key.as_ref());
-        let stream = ctx.new_stream()?;
+        let stream = match (pair, shard) {
+            (Some(pair), Some(shard)) => Arc::clone(&pair.stream[shard]),
+            _ => ctx.new_stream()?,
+        };
         let mut functions = Kernels::new();
         let fast = if prefill_width == 256 {
             FAST_MODULES
@@ -1010,6 +1163,7 @@ impl Device {
                         iq3_api,
                         sparse,
                         headroom,
+                        owner,
                     )?,
                 )
             } else {
@@ -1048,7 +1202,10 @@ impl Device {
                     .ok_or(crate::CacheError::AllocationFailed { buffer: "initial full KV" })?,
                 cs: stream.alloc_zeros(cs)?,
                 toks: stream.alloc_zeros(token_capacity)?,
-                selection: Selection::new(&stream, model.n_vocab)?,
+                selection: owner
+                    .owns(OUTPUT_SET)
+                    .then(|| Selection::new(&stream, model.n_vocab))
+                    .transpose()?,
                 #[cfg(feature = "serve")]
                 live_device_capacity: None,
                 #[cfg(feature = "serve")]
@@ -1336,6 +1493,22 @@ impl Device {
             n_vocab,
             winner,
         )
+    }
+
+    /// A weight set this device holds, for kernels that take the weight base but never read it
+    /// (the second shard of a split holds no layer 0).
+    pub(super) fn housekeeping_weight(&self) -> usize {
+        match &self.weights {
+            WeightStorage::Iq3 { sets, .. } if sets[0].is_none() => OUTPUT_SET,
+            _ => 0,
+        }
+    }
+
+    /// Address of this shard's implant signal values (`MAX_SLOTS` f32), when a plan installed any.
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+
+    pub(super) fn signal_bus_address(&self) -> Option<u64> {
+        self.implants.signal_values_address(&self.stream)
     }
 
     pub(super) fn active_act(&self) -> &Buffer<f32> {
@@ -1737,6 +1910,19 @@ impl Device {
         Ok(())
     }
 
+    /// Rows of the leased wide arena (`0` without one).
+    pub(super) fn wide_width(&self) -> usize {
+        self.wide.as_ref().map_or(0, |wide| wide.width)
+    }
+
+    /// Rounds the wide embedding stage's pinned upload buffer through `stages` buffers.
+    pub(super) fn set_embedding_ring(&mut self, stages: usize) -> Result<()> {
+        match self.wide.as_mut() {
+            Some(wide) => wide.embedding.set_ring(&self.stream, stages),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn stage_embedding(&mut self, model: &RuntimeModel, ids: &[u32]) -> Result<()> {
         let embedding = self
             .wide
@@ -1755,7 +1941,10 @@ impl Device {
 
     /// Copy the requested prediction and any native-expert receipt, then wait once.
     pub(super) fn select(&mut self, input: SelectionInput) -> Result<Selected<'_>> {
-        let selection = &mut self.selection;
+        let selection = self.selection.as_mut().ok_or(crate::ScheduleError::UnsupportedOption {
+            option: "INK_ROCM_DEVICES",
+            requirement: "sampling runs on the shard that owns the output head",
+        })?;
         match input {
             SelectionInput::Token(pos) => self.stream.memcpy_dtoh(
                 &self.toks.slice(pos..pos + 1),
@@ -2426,7 +2615,7 @@ impl Device {
         unreachable!("CUDA IQ3 mode is always native")
     }
 
-    #[cfg(feature = "serve")]
+    #[cfg(any(feature = "serve", all(feature = "rocm", feature = "iq3")))]
     pub(super) fn weight_report(&self) -> (Vec<usize>, usize, usize, usize) {
         let (sets, stage) = match &self.weights {
             WeightStorage::Q4(w) => (&w.resident, w.staging.len()),
@@ -2501,7 +2690,9 @@ impl Device {
     }
 
     #[cfg(all(feature = "rocm", feature = "iq3"))]
-    pub(super) fn load_verify_graph(&mut self, model: &RuntimeModel, width: usize, encoding: Encoding) -> Result<()> {
+    /// `embed_table`: upload the token table `VerifyEmbed` reads (shard 0, or the single
+    /// device); the head shard of a split never embeds and keeps a one-byte stub.
+    pub(super) fn load_verify_graph(&mut self, model: &RuntimeModel, width: usize, encoding: Encoding, embed_table: bool) -> Result<()> {
         assert_eq!(model.tok_embd.ty, inkspren_core::gguf::T_Q4_K);
         assert_eq!(width, super::schedule::verify_graph::WIDTH);
         if self.whole_decode.verify.is_some() {
@@ -2535,7 +2726,12 @@ impl Device {
         self.whole_decode.verify = Some(whole_decode::VerifyBuffers {
             graphs: std::array::from_fn(|_| None),
             paged_graphs: std::array::from_fn(|_| None),
-            table: Arc::new(self.stream.clone_htod(table)?),
+            split_graphs: std::array::from_fn(|_| None),
+            table: if embed_table {
+                Arc::new(self.stream.clone_htod(table)?)
+            } else {
+                Arc::new(self.stream.clone_htod(&[0u8][..])?)
+            },
             proposals: self.stream.alloc_zeros(width)?, metadata: self.stream.alloc_zeros(8 * width)?,
             receipt: self.stream.alloc_zeros(super::schedule::verify_graph::RECEIPT_WORDS)?,
             builds: 0, replays: 0,
@@ -2834,16 +3030,7 @@ impl Device {
             return true;
         }
         #[cfg(all(feature = "rocm", feature = "iq3"))]
-        if self.whole_decode.graphs.iter().any(Option::is_some) {
-            return true;
-        }
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
-        if self
-            .whole_decode
-            .verify
-            .as_ref()
-            .is_some_and(whole_decode::VerifyBuffers::has_graphs)
-        {
+        if self.whole_decode.has_graphs() {
             return true;
         }
         self.decode_graphs
@@ -2852,18 +3039,15 @@ impl Device {
     }
 
     // Called after the stream fence, before captured KV or token storage is replaced.
+    /// Retires every captured graph of this device (whole-step, split segments, verify,
+    /// per-slot, prefill): call whenever a buffer such graphs address moves.
     pub(super) fn invalidate_decode_graphs(&mut self) {
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         if let Some(cache) = self.prefill_graph_mut() {
             cache.invalidate();
         }
         #[cfg(all(feature = "rocm", feature = "iq3"))]
-        {
-            self.whole_decode.graphs = std::array::from_fn(|_| None);
-            if let Some(v) = &mut self.whole_decode.verify {
-                v.clear_graphs();
-            }
-        }
+        self.whole_decode.drop_graphs();
         if let Some(graphs) = &mut self.decode_graphs {
             for graph in graphs.iter_mut() {
                 *graph = None;
@@ -3200,6 +3384,36 @@ impl Device {
         self.stream.synchronize()?;
         Ok(state)
     }
+
+}
+
+#[cfg(feature = "serve")]
+impl PrefixState {
+    /// Folds shard 1's half of a pipeline split into this shard 0 image: every KV plane
+    /// stores `HEAD_ROWS` rows per visit in bank order and the conv state `NCH * 3` floats
+    /// per visit, so the image equals a single device's.
+    #[cfg(feature = "serve")]
+    pub(super) fn merge_replica(&mut self, replica: &PrefixState, cache: &Geometry) {
+
+        let vector = cache.encoding().vector_words();
+        let rows = [self.shape.pos.min(super::model::EXT), self.shape.dense_rows];
+        let head_rows = 2 * super::model::NKV;
+        for (bank, index, slot) in cache.replica_rows() {
+            let width = rows[bank] * vector;
+            let start = index * head_rows * width;
+            let range = start..start + head_rows * width;
+            match bank {
+                0 => self.swa[range.clone()].copy_from_slice(&replica.swa[range]),
+                _ => self.full[range.clone()].copy_from_slice(&replica.full[range]),
+            }
+            let conv = slot * super::model::NCH * 3;
+            let conv = conv..conv + super::model::NCH * 3;
+            self.cs[conv.clone()].copy_from_slice(&replica.cs[conv]);
+        }
+    }
+}
+
+impl Device {
 
     pub(super) fn restore_prefix_state(
         &mut self,

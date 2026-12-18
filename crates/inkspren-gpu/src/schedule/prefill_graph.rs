@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use rocmrc::hip::{result, sys};
-
 use crate::{
     KernelId, Result,
     abi::ArgPack,
@@ -24,7 +22,7 @@ struct Capture {
 impl Capture {
     fn begin(stream: &Arc<Stream>) -> Result<Self> {
         stream.synchronize()?;
-        stream.begin_capture(sys::hipStreamCaptureMode::hipStreamCaptureModeThreadLocal)?;
+        driver::begin_graph_capture(stream)?;
         let restore_tracking = stream.context().is_event_tracking();
         // No allocations, transfers, foreign queues or callbacks are allowed
         // during capture. All captured operands remain single-stream-owned.
@@ -40,9 +38,7 @@ impl Capture {
 
     fn end(&mut self) -> std::result::Result<RawGraph, driver::Error> {
         self.active = false;
-        let result = driver::guard_cleanup(unsafe {
-            result::stream::end_capture(self.stream.hip_stream())
-        });
+        let result = driver::guard_cleanup(driver::end_graph_capture(&self.stream));
         if self.restore_tracking {
             unsafe { self.stream.context().enable_event_tracking() };
         }
@@ -57,7 +53,9 @@ impl Drop for Capture {
                 Ok(graph) if !graph.is_null() => self
                     .stream
                     .context()
-                    .record_err(driver::guard_cleanup(unsafe { driver::destroy_graph(graph) })),
+                    .record_err(driver::guard_cleanup(unsafe {
+                        driver::destroy_graph(self.stream.context(), graph)
+                    })),
                 Ok(_) => {}
                 Err(err) => self.stream.context().record_err::<()>(Err(err)),
             }

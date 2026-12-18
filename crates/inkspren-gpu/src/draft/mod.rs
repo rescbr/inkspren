@@ -1,10 +1,12 @@
 pub(crate) mod native;
 pub(crate) mod spec_width;
+#[cfg(all(feature = "rocm", feature = "iq3"))]
+pub(crate) mod step_trace;
 
 use self::native::Drafter;
 use self::spec_width::AdaptiveSpecWidth;
 use crate::schedule::verify_graph::{Verify, WIDTH};
-use crate::{Engine, Guidance, Opts, Result, Sampler, Session};
+use crate::{Device, Engine, Guidance, Opts, Result, Sampler, Session};
 use inkspren_core::assets::{self, DraftKind};
 use inkspren_core::{DrafterChoice, InferenceSession};
 use std::path::Path;
@@ -55,8 +57,18 @@ impl DraftRuntime {
         })
     }
 
+    /// Attaches the tap lease on the head shard; in a split, shard 0 gets a tap-0 mirror of the
+    /// same size that the first crossing of every forward copies into shard 1's lease.
     fn bind(&self, e: &mut Engine, start: usize) -> Result<()> {
-        e.device.attach_draft_taps(self.tap_rows, start, self.consumer())
+        let consumer = self.consumer();
+        let capacity = self.tap_rows;
+        let mirror: Box<super::device::draft_taps::Consume> =
+            Box::new(|_: &std::sync::Arc<crate::driver::Stream>, _: usize, _: &[u32], _: &crate::driver::Buffer<u16>| Ok(()));
+        let second = e.split.as_ref().is_some();
+        if second {
+            e.device.attach_draft_taps(capacity, start, mirror)?;
+        }
+        e.tail().attach_draft_taps(capacity, start, consumer)
     }
 
     fn open(e: &mut Engine, kind: DraftKind, model: &Path, registered: bool, start: usize) -> Result<Self> {
@@ -134,11 +146,20 @@ impl DraftSource {
         let tap_rows = DraftRuntime::tap_rows(e);
         let producer = unsafe { Drafter::open(e, &paths)? };
         e.device.load_speculation(e.cache.encoding())?;
-        e.device.load_verify_graph(&e.model, WIDTH, e.cache.encoding())?;
+        e.device.load_verify_graph(&e.model, WIDTH, e.cache.encoding(), true)?;
+        // As `Verify::new`: a split's head shard runs the verifier's pack, head and trial kernels.
+        let split = e.split.is_some();
+        if let Some(second) = e.split.as_mut() {
+            let encoding = e.cache.encoding();
+            second.device.load_speculation(encoding)?;
+            second.device.load_verify_graph(&e.model, WIDTH, encoding, !split)?;
+        }
         let mode = match kind { DraftKind::DSpark => "dspark", DraftKind::DFlash2 => "dflash2" };
+        let lease = tap_rows * super::device::draft_taps::TAP_ROW_WORDS * size_of::<u16>();
         let charge = producer.context_bytes() + Verify::sequence_bytes(e)
             + super::device::whole_decode::VerifyBuffers::DEVICE_BYTES
-            + tap_rows * super::device::draft_taps::TAP_ROW_WORDS * size_of::<u16>();
+            + lease
+            + split as usize * lease;
         let [native, operands] = producer.bytes();
         eprintln!("[concurrency] event=drafter-owner drafter={mode} owners=1 native_bytes={native} operands_bytes={operands} sequence_draft_device_bytes={charge}");
         Ok(Self { producer: Arc::new(Mutex::new(producer)), tap_rows, mode, charge })
@@ -163,7 +184,19 @@ impl DraftSource {
         let stream = &e.device.stream;
         buffers.whole.verify = Some(e.device.whole_decode.verify.as_ref().expect("shared verifier table").for_sequence(stream)?);
         buffers.whole.enabled = true;
-        buffers.taps = Some(super::device::draft_taps::DraftTaps::new(stream, self.tap_rows, 0, runtime.consumer())?);
+        // As `bind`: the lease the drafter reads sits on the head shard; shard 0 holds a tap-0
+        // mirror that the first crossing of every forward copies into it.
+        match (&e.split, buffers.replica.as_deref_mut()) {
+            (Some(_), Some(replica)) => {
+                let mirror: Box<super::device::draft_taps::Consume> = Box::new(|_: &std::sync::Arc<crate::driver::Stream>, _: usize, _: &[u32], _: &crate::driver::Buffer<u16>| Ok(()));
+                buffers.taps = Some(super::device::draft_taps::DraftTaps::new(stream, self.tap_rows, 0, mirror)?);
+                replica.whole.enabled = true;
+                replica.taps = Some(super::device::draft_taps::DraftTaps::new(&e.tail_ref().stream, self.tap_rows, 0, runtime.consumer())?);
+            }
+            _ => {
+                buffers.taps = Some(super::device::draft_taps::DraftTaps::new(stream, self.tap_rows, 0, runtime.consumer())?);
+            }
+        }
         Ok(runtime)
     }
 }
@@ -187,9 +220,15 @@ impl Engine {
         } else {
             None
         };
-        self.device.whole_decode.enabled = blocked.is_none();
+        // `INKSPREN_SPLIT_GRAPHS=0`: the split stays on eager launches (debug and A/B switch).
+        let split = self.split.is_some();
+        let graphs = std::env::var_os("INKSPREN_SPLIT_GRAPHS").is_none_or(|value| value != "0");
+        self.each_shard(|device| {
+            device.whole_decode.enabled = blocked.is_none() && (graphs || !split);
+            Ok(())
+        })?;
         let blocked = blocked.or_else(|| {
-            (!self.device.can_verify_native())
+            (!self.tail_ref().can_verify_native())
                 .then_some("drafting needs native IQ3 experts, a resident output head and the standard arena")
         });
         if opts.drafter == DrafterChoice::Off || !valid_command {
@@ -199,13 +238,19 @@ impl Engine {
             if opts.drafter.explicit() {
                 return Err(crate::DraftError::RequestedDrafterUnavailable { reason }.into());
             }
-            let fallback = if self.device.can_capture_whole_decode() {
+            let fallback = if self.device.can_capture_whole_decode() && self.tail_ref().can_capture_whole_decode() {
                 "whole B1 where eligible"
             } else {
                 "ordinary decode"
             };
             eprintln!("[inkspren] drafter auto: {fallback} ({reason})");
             return Ok(());
+        }
+        if self.split.is_some() {
+            eprintln!(
+                "[inkspren] split (INK_ROCM_DEVICES): HIP graphs per segment{}; INKSPREN_SPLIT_GRAPHS=0 selects eager launches",
+                if opts.drafter != DrafterChoice::Off { " and DFlash2 on shard 1" } else { "" }
+            );
         }
         let candidates: &[DraftKind] = match opts.drafter {
             DrafterChoice::Auto if self.model.output.ty == inkspren_core::gguf::T_Q6_K => {
@@ -227,7 +272,7 @@ impl Engine {
                     }
                     Err(error) if !opts.drafter.explicit() => {
                         super::reload::drain(&self.device.stream)?;
-                        self.device.release_verify()?;
+                        self.each_shard(Device::release_verify)?;
                         last_error = Some(error);
                     }
                     Err(error) => return Err(error),
@@ -268,7 +313,7 @@ impl Engine {
                 Err(error) if !opts.drafter.explicit() => {
                     // No target work was submitted. Only continue if the stream remains usable.
                     super::reload::drain(&self.device.stream)?;
-                    self.device.release_verify()?;
+                    self.each_shard(Device::release_verify)?;
                     last_error = Some(error);
                 }
                 Err(error) => {
@@ -298,7 +343,7 @@ impl Engine {
                 }
                 Err(error) if !deferred.explicit => {
                     super::reload::drain(&self.device.stream)?;
-                    self.device.release_verify()?;
+                    self.each_shard(Device::release_verify)?;
                     last_error = Some(error);
                 }
                 Err(error) => {
@@ -363,7 +408,7 @@ impl Engine {
                 }
                 Err(error) if !choice.explicit() => {
                     super::reload::drain(&self.device.stream)?;
-                    self.device.release_verify()?;
+                    self.each_shard(Device::release_verify)?;
                     last_error = Some(error);
                 }
                 Err(error) => {
@@ -384,8 +429,8 @@ impl Engine {
         runtime.detector = Detector::Ready;
         runtime.spec_width.reset_acceptance();
         let reset = (|| {
-            if self.device.draft_capacity().is_some() {
-                self.device.align_draft_taps(0)?;
+            if self.tail_ref().draft_capacity().is_some() {
+                self.tail().align_draft_taps(0)?;
                 runtime.producer.lock().unwrap().reset()
             } else {
                 runtime.producer.lock().unwrap().reset()?;
@@ -397,7 +442,7 @@ impl Engine {
     }
 
     pub(super) fn draft_checkpoint_bytes(&self, pos: usize) -> Option<u64> {
-        self.device.draft_capacity()?;
+        self.tail_ref().draft_capacity()?;
         self.draft
             .as_ref()?
             .producer
@@ -410,7 +455,7 @@ impl Engine {
         &mut self,
         pos: usize,
     ) -> Result<super::native_draft::Checkpoint> {
-        self.device.check_draft_frontier(pos)?;
+        self.tail().check_draft_frontier(pos)?;
         self.draft
             .as_ref()
             .expect("eligible drafter")
@@ -439,8 +484,8 @@ impl Engine {
             else {
                 return Ok(None);
             };
-            if self.device.draft_capacity().is_some() {
-                self.device.align_draft_taps(pos)?;
+            if self.tail_ref().draft_capacity().is_some() {
+                self.tail().align_draft_taps(pos)?;
             } else {
                 runtime.bind(self, pos)?;
             }
@@ -468,8 +513,8 @@ impl Engine {
             if !supported {
                 return Ok(false);
             }
-            if self.device.draft_capacity().is_some() {
-                self.device.align_draft_taps(pos)?;
+            if self.tail_ref().draft_capacity().is_some() {
+                self.tail().align_draft_taps(pos)?;
             } else {
                 runtime.bind(self, pos)?;
             }
@@ -501,10 +546,10 @@ impl Engine {
 
     pub(super) fn bypass_drafting(&mut self, reason: &str, release: bool) -> Result<()> {
         if self.draft.is_some() {
-            let active = self.device.draft_capacity().is_some();
-            self.device.remove_draft_taps()?;
+            let active = self.tail_ref().draft_capacity().is_some();
+            self.each_shard(|device| device.remove_draft_taps())?;
             if release {
-                self.device.release_verify()?;
+                self.each_shard(Device::release_verify)?;
                 self.draft = None;
             }
             if active {
@@ -566,13 +611,15 @@ impl Session<'_> {
             return Ok(Group::Scalar);
         }
         let max_allowed = WIDTH.min(remaining - 1).min(ctx);
-        if e.draft.is_none() || e.device.draft_capacity().is_none()
-            || !e.device.can_verify_native()
-        {
+        // The tap lease, the head and the verifier's receipt live on the head shard.
+        let tail = e.tail_ref();
+        if e.draft.is_none() || tail.draft_capacity().is_none() || !tail.can_verify_native() {
             return Ok(Group::Scalar);
         }
         let mut runtime = self.engine.draft.take().expect("bound taps own a drafter");
+        let mut traced = (0, 0);
         let result: Result<Group> = (|| {
+            step_trace::begin(trace_streams(self.engine));
             let device = &self.engine.device;
             if matches!(runtime.detector, Detector::CheckLive)
                 && device.implants.initial_verify_gate(&device.stream)?
@@ -580,7 +627,7 @@ impl Session<'_> {
                 return Ok(Group::Scalar);
             }
             runtime.detector = Detector::Ready;
-            self.engine.device.check_draft_frontier(pos)?;
+            self.engine.tail().check_draft_frontier(pos)?;
             let paged = self.engine.pager.is_some();
             let conf_gate = runtime.spec_width.conf_gate_enabled();
             let pack_limit = if conf_gate {
@@ -590,7 +637,7 @@ impl Session<'_> {
             };
             let builds_before = self
                 .engine
-                .device
+                .tail_ref()
                 .whole_decode
                 .verify
                 .as_ref()
@@ -602,14 +649,21 @@ impl Session<'_> {
             } else {
                 (0.0, 1.0, 0)
             };
+            let t0 = Instant::now();
+            step_trace::mark("frontier");
             let (rows_ptr, conf_ptr, has_dists) = runtime
                 .producer
                 .lock()
                 .unwrap()
                 .propose_device(root, pos, draft_temp, draft_top_p, draft_seed)?;
+            let t1 = Instant::now();
+            step_trace::mark("draft");
             let rows = NonNull::new(rows_ptr.cast_mut()).ok_or(crate::DraftError::NullProposal)?;
-            if let Some(diag) = self.engine.device.loop_diag.as_mut() {
-                diag.begin_step(pos, self.stats.gen_tokens);
+            // The loop diagnostic reads the head's rows on the single device only.
+            if self.engine.split.is_none() {
+                if let Some(diag) = self.engine.device.loop_diag.as_mut() {
+                    diag.begin_step(pos, self.stats.gen_tokens);
+                }
             }
             let checked = runtime.verify.check_width_with_conf(
                 self.engine,
@@ -630,6 +684,7 @@ impl Session<'_> {
                     }
                 },
             )?;
+            let t2 = Instant::now();
             checked.diag_finish_step(self.engine, self.eos)?;
             let receipt = &checked.receipt;
             let offered = receipt[7] as usize;
@@ -639,7 +694,7 @@ impl Session<'_> {
             runtime.windows += u64::from(grouped);
             if valid == 0 {
                 runtime.verify.commit(self.engine, pos, 0)?;
-                self.engine.device.check_experts()?;
+                self.engine.each_shard(|device| device.check_experts())?;
                 runtime.detector = Detector::CheckLive;
                 return Ok(Group::Scalar);
             }
@@ -666,6 +721,8 @@ impl Session<'_> {
                     |session, row| checked.predict(session.engine, row, sampler),
                 )
             };
+            step_trace::mark("walk");
+            let t3 = Instant::now();
             let Walk { keep, next } = match attempted {
                 Ok(walk) => walk,
                 Err(error) => {
@@ -675,31 +732,45 @@ impl Session<'_> {
             };
             runtime.verify.commit_selected(self.engine, pos, keep, sampled.then_some(next).flatten())?;
             if keep == 0 || next.is_none() {
-                self.engine.device.check_experts()?;
+                self.engine.each_shard(|device| device.check_experts())?;
             }
             if let Some(id) = checked.crossing_offer(keep, next) {
                 runtime.detector = Detector::Scalar { pos: pos + keep, id };
             }
             for &tok in &ids[..keep] {
-                self.engine.device.observe_committed_token(tok);
+                self.engine.tail().observe_committed_token(tok);
             }
             if let Some(tok) = next {
-                self.engine.device.observe_committed_token(tok);
+                self.engine.tail().observe_committed_token(tok);
             }
             if self.engine.device.flush_cycle_escape()? {
                 runtime.detector = Detector::CheckLive;
             }
+            let t4 = Instant::now();
+            step_trace::mark("commit");
+            if std::env::var_os("INKSPREN_TRACE_DRAFT").is_some() {
+                eprintln!(
+                    "[draft-trace] pos={pos} width={} keep={keep} propose_us={} verify_us={} walk_us={} commit_us={}",
+                    checked.width,
+                    (t1 - t0).as_secs_f64() * 1e6,
+                    (t2 - t1).as_secs_f64() * 1e6,
+                    (t3 - t2).as_secs_f64() * 1e6,
+                    (t4 - t3).as_secs_f64() * 1e6
+                );
+            }
             if keep > 0 {
-                self.engine.device.publish_draft(pos, &ids[..keep])?;
+                self.engine.tail().publish_draft(pos, &ids[..keep])?;
+                step_trace::mark("published");
                 self.pos = pos + keep;
                 if grouped {
                     runtime.accepted += keep as u64;
                 }
             }
+            traced = (checked.width, keep);
             if grouped {
                 let builds_after = self
                     .engine
-                    .device
+                    .tail_ref()
                     .whole_decode
                     .verify
                     .as_ref()
@@ -721,6 +792,7 @@ impl Session<'_> {
             })
         })();
         self.engine.draft = Some(runtime);
+        step_trace::report(pos, traced.0, traced.1);
         result
     }
 }
@@ -839,4 +911,10 @@ mod tests {
             }
         }
     }
+}
+
+/// Shard streams for the step trace: shard 0's and, under a split, shard 1's (the head shard).
+#[cfg(all(feature = "rocm", feature = "iq3"))]
+fn trace_streams(e: &Engine) -> [Option<Arc<crate::driver::Stream>>; 2] {
+    [Some(e.device.stream.clone()), e.split.as_ref().map(|s| s.device.stream.clone())]
 }

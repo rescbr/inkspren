@@ -599,7 +599,7 @@ impl<'a> Serial<'a> {
         let fixed = session.engine.draft.as_ref().map_or(0, |draft| draft.live_bytes(session.engine));
         #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         let fixed = 0;
-        session.engine.device.set_live_device_capacity(cap, fixed);
+        session.engine.set_live_capacity(cap.map(|cap| (cap, fixed)), None);
         let result = (|| {
             // Always reset before reuse, including after an interrupted prefill or decode.
             session.reset_messages().map_err(internal)?;
@@ -678,7 +678,7 @@ impl<'a> Serial<'a> {
             }
             Ok(reply)
         })();
-        session.engine.device.set_live_device_capacity(None, 0);
+        session.engine.set_live_capacity(None, None);
         // Even an interrupted engine request held the workspace until this point.
         device_idle.finish(self.origin.elapsed());
         result

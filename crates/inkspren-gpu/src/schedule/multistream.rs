@@ -247,7 +247,15 @@ impl<'a> Step<'a> {
     ) -> Result<Vec<StateCutRow>> {
         let (arenas, stride) = self.act_rows(total_rows);
         let stride = stride as usize;
-        let flat = self.device.ms_read_act(arenas.start, total_rows * stride)?;
+        let flat = self.device.dev_ref().ms_read_act(arenas.start, total_rows * stride)?;
+        // The LoopCD reference (fixed arena offset, written at slot 17) is current only on the
+        // shard owning that slot; the Loop2Cut capture runs on the other one.
+        let reference_rows = self
+            .device
+            .other_owner(LOOP_END - 1)
+            .map(|owner| owner.ms_read_act(arenas.start, total_rows * stride))
+            .transpose()?;
+        let reference = reference_rows.as_ref().unwrap_or(&flat);
         let mut out = Vec::with_capacity(total_rows);
         for g_idx in 0..total_rows {
             let row_slot = total_rows - 1 - g_idx;
@@ -267,8 +275,8 @@ impl<'a> Step<'a> {
                 vecs.push(flat[rbase + m1_off..rbase + m1_off + E].to_vec());
                 if let Some(ref_off) = self.ar.loopcd_reference {
                     let ro = ref_off as usize;
-                    vecs.push(flat[rbase + ro..rbase + ro + E].to_vec());
-                    vecs.push(flat[rbase + ro + E..rbase + ro + 2 * E].to_vec());
+                    vecs.push(reference[rbase + ro..rbase + ro + E].to_vec());
+                    vecs.push(reference[rbase + ro + E..rbase + ro + 2 * E].to_vec());
                 } else {
                     vecs.push(vec![0.0f32; E]);
                     vecs.push(vec![0.0f32; E]);
@@ -299,20 +307,21 @@ impl<'a> Step<'a> {
         self.ms_strict_width = strict_width;
         self.reuse_experts = true;
         let ids: Vec<u32> = flat_rows.iter().map(|r| r.token).collect();
-        self.device.stage_embedding(self.model, &ids)?;
-        let has_imsa = self.device.has_imsa();
+        self.device.dev().stage_embedding(self.model, &ids)?;
+        let has_imsa = self.device.dev().has_imsa();
         if has_imsa {
             for (g, row) in flat_rows.iter().enumerate() {
                 self.arena_index = total_rows - 1 - g;
                 let (ch_emb_off, delta_off) = {
-                    let ad = self.device.imsa_adapter().unwrap();
+                    let ad = self.device.dev().imsa_adapter().unwrap();
                     (
                         ad.spec.offsets.channel_embedding,
                         ad.spec.embed_delta(row.token),
                     )
                 };
-                self.device.ms_embed_imsa(
-                    self.act_range(),
+                let range = self.act_range();
+                self.device.dev().ms_embed_imsa(
+                    range,
                     &Embed {
                         emb_lo: g as u32 * self.model.tok_embd.row_bytes,
                         emb_hi: 0,
@@ -335,10 +344,19 @@ impl<'a> Step<'a> {
         let mut l23_cuts_per_tick: Vec<Vec<Layer23CutRow>> = Vec::new();
         let mut state_cuts_per_tick: Vec<Vec<StateCutRow>> = Vec::new();
         let loop2_first_slot = N_PHYS + (LOOP_END - LOOP_START);
-        let mut va = VecAlloc { next: 1, n: N_VEC };
+        let mut va = VecAlloc::new();
         let (cur, mut blocks) =
             inkspren_core::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
                 self.ms_visit = Some(visit);
+                let skipped = match mode {
+                    MsTickMode::Loop2Cut => visit.slot >= loop2_first_slot || visit.layer >= LOOP_END,
+                    MsTickMode::CodaCut => visit.layer >= LOOP_END,
+                    _ => false,
+                };
+                // Device boundary first: the cut captures below read the crossed-in vectors.
+                if !skipped {
+                    self.enter_shard(visit.layer, cur, blocks, pinned, &mut va, 0..total_rows)?;
+                }
                 if mode == MsTickMode::Loop2Cut {
                     if visit.slot == loop2_first_slot {
                         let captured = self.capture_state_cut_rows(total_rows, blocks, cur, msg, true)?;
@@ -347,7 +365,7 @@ impl<'a> Step<'a> {
                             state_cuts_per_tick.push(it.by_ref().take(plan.rows.len()).collect());
                         }
                     }
-                    if visit.slot >= loop2_first_slot || visit.layer >= LOOP_END {
+                    if skipped {
                         if visit.layer % BLOCK == 0 {
                             blocks.push(cur);
                         }
@@ -363,7 +381,7 @@ impl<'a> Step<'a> {
                             state_cuts_per_tick.push(it.by_ref().take(plan.rows.len()).collect());
                         }
                     }
-                    if visit.layer >= LOOP_END {
+                    if skipped {
                         if visit.layer % BLOCK == 0 {
                             blocks.push(cur);
                         }
@@ -386,7 +404,7 @@ impl<'a> Step<'a> {
                     let active_pre: Vec<_> = pre_sites
                         .iter()
                         .filter_map(|&(name, x, y, flags)| {
-                            self.device
+                            self.device.dev()
                                 .imsa_adapter()
                                 .and_then(|ad| {
                                     ad.spec
@@ -545,7 +563,7 @@ impl<'a> Step<'a> {
                 if capture_l23 {
                     let (arenas, stride) = self.act_rows(total_rows);
                     let stride = stride as usize;
-                    let flat = self.device.ms_read_act(arenas.start, total_rows * stride)?;
+                    let flat = self.device.dev_ref().ms_read_act(arenas.start, total_rows * stride)?;
                     let in_off = proj.in_off as usize;
                     let out_off = proj.out_off as usize;
                     let res_off = wo.res_off as usize;
@@ -577,7 +595,7 @@ impl<'a> Step<'a> {
                     return Ok(mid);
                 }
                 let wo_lora = if has_imsa {
-                    self.device.imsa_adapter().and_then(|ad| {
+                    self.device.dev().imsa_adapter().and_then(|ad| {
                         ad.spec
                             .lora(visit, LoraSite::Wo)
                             .map(|p| (p, ad.spec.raw.lora_alpha))
@@ -622,7 +640,7 @@ impl<'a> Step<'a> {
             blocks.push(cur);
             let ar = self.ar;
             self.weight = OUTPUT_SET;
-            self.device.bind(self.model, OUTPUT_SET)?;
+            self.device.dev().bind(self.model, OUTPUT_SET)?;
             let mix = self.mix_job(
                 &blocks,
                 self.model.output_res_query as i32,
@@ -633,7 +651,7 @@ impl<'a> Step<'a> {
             let (arenas, stride) = self.act_rows(total_rows);
             self.mix_in(KernelId::Mix, &[mix], total_rows, arenas.clone())?;
             let stride = stride as usize;
-            let flat = self.device.ms_read_act(arenas.start, total_rows * stride)?;
+            let flat = self.device.dev_ref().ms_read_act(arenas.start, total_rows * stride)?;
             let fout = ar.fout as usize;
             let mut g_base = 0usize;
             for plan in plans {
@@ -649,7 +667,8 @@ impl<'a> Step<'a> {
                 hiddens_per_tick.push(tick_h);
             }
         }
-        self.device.check_experts()?;
+        self.device.dev().check_experts()?;
+        self.mirror_signal_bus()?;
         Ok((hiddens_per_tick, l23_cuts_per_tick, state_cuts_per_tick))
     }
 
@@ -665,20 +684,21 @@ impl<'a> Step<'a> {
         self.ms_strict_width = strict_width;
         self.reuse_experts = true;
         let ids: Vec<_> = plan.rows.iter().map(|row| row.token).collect();
-        self.device.stage_embedding(self.model, &ids)?;
-        let has_imsa = self.device.has_imsa();
+        self.device.dev().stage_embedding(self.model, &ids)?;
+        let has_imsa = self.device.dev().has_imsa();
         if has_imsa {
             for (i, row) in plan.rows.iter().enumerate() {
                 self.arena_index = count - 1 - i;
                 let (ch_emb_off, delta_off) = {
-                    let ad = self.device.imsa_adapter().unwrap();
+                    let ad = self.device.dev().imsa_adapter().unwrap();
                     (
                         ad.spec.offsets.channel_embedding,
                         ad.spec.embed_delta(row.token),
                     )
                 };
-                self.device.ms_embed_imsa(
-                    self.act_range(),
+                let range = self.act_range();
+                self.device.dev().ms_embed_imsa(
+                    range,
                     &Embed {
                         emb_lo: i as u32 * self.model.tok_embd.row_bytes,
                         emb_hi: 0,
@@ -700,15 +720,24 @@ impl<'a> Step<'a> {
         let mut l23_cuts: Vec<Layer23CutRow> = Vec::new();
         let mut state_cuts: Vec<StateCutRow> = Vec::new();
         let loop2_first_slot = N_PHYS + (LOOP_END - LOOP_START);
-        let mut va = VecAlloc { next: 1, n: N_VEC };
+        let mut va = VecAlloc::new();
         let (cur, mut blocks) =
             inkspren_core::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
                 self.ms_visit = Some(visit);
+                let skipped = match mode {
+                    MsTickMode::Loop2Cut => visit.slot >= loop2_first_slot || visit.layer >= LOOP_END,
+                    MsTickMode::CodaCut => visit.layer >= LOOP_END,
+                    _ => false,
+                };
+                // Device boundary first: the cut captures below read the crossed-in vectors.
+                if !skipped {
+                    self.enter_shard(visit.layer, cur, blocks, pinned, &mut va, 0..count)?;
+                }
                 if mode == MsTickMode::Loop2Cut {
                     if visit.slot == loop2_first_slot {
                         state_cuts = self.capture_state_cut_rows(count, blocks, cur, msg, true)?;
                     }
-                    if visit.slot >= loop2_first_slot || visit.layer >= LOOP_END {
+                    if skipped {
                         if visit.layer % BLOCK == 0 {
                             blocks.push(cur);
                         }
@@ -720,7 +749,7 @@ impl<'a> Step<'a> {
                     if visit.layer == LOOP_END {
                         state_cuts = self.capture_state_cut_rows(count, blocks, cur, None, false)?;
                     }
-                    if visit.layer >= LOOP_END {
+                    if skipped {
                         if visit.layer % BLOCK == 0 {
                             blocks.push(cur);
                         }
@@ -744,6 +773,7 @@ impl<'a> Step<'a> {
                         ] {
                             let pair = self
                                 .device
+                                .dev_ref()
                                 .imsa_adapter()
                                 .and_then(|ad| ad.spec.lora(visit, name).map(|p| (p, ad.spec.raw.lora_alpha)));
                             if let Some((p, alpha)) = pair {
@@ -770,7 +800,7 @@ impl<'a> Step<'a> {
                     self.go(KernelId::MsAttn, &args, (nsplit, NKV, 1), 128)?;
                     self.attention_combine(nsplit as u32)?;
                     let base_off = (self.act_range().start + self.ar.attn_g as usize) as u32;
-                    self.device.run_pre_attn_out_proj(
+                    self.device.dev().run_pre_attn_out_proj(
                         visit.layer,
                         visit.slot,
                         true,
@@ -800,7 +830,7 @@ impl<'a> Step<'a> {
                     // (replaces 7 * count synchronous GPU stalls per tick).
                     let (arenas, stride) = self.act_rows(count);
                     let stride = stride as usize;
-                    let flat = self.device.ms_read_act(arenas.start, count * stride)?;
+                    let flat = self.device.dev_ref().ms_read_act(arenas.start, count * stride)?;
                     let in_off = proj.in_off as usize;
                     let out_off = proj.out_off as usize;
                     let res_off = wo.res_off as usize;
@@ -827,7 +857,7 @@ impl<'a> Step<'a> {
                     return Ok(mid);
                 }
                 let wo_lora = if has_imsa {
-                    self.device
+                    self.device.dev()
                         .imsa_adapter()
                         .and_then(|ad| ad.spec.lora(visit, LoraSite::Wo).map(|p| (p, ad.spec.raw.lora_alpha)))
                 } else {
@@ -874,7 +904,7 @@ impl<'a> Step<'a> {
                         self.ms_project_head(row, output.channel, slot, &blocks)?
                     } else {
                         self.project_head(row, &blocks)?;
-                        self.device.read_logits(self.ar, self.model.n_vocab)?
+                        self.device.dev().read_logits(self.ar, self.model.n_vocab)?
                     };
                     logits.push(head);
                 }
@@ -883,7 +913,7 @@ impl<'a> Step<'a> {
                 blocks.push(cur);
                 let ar = self.ar;
                 self.weight = OUTPUT_SET;
-                self.device.bind(self.model, OUTPUT_SET)?;
+                self.device.dev().bind(self.model, OUTPUT_SET)?;
                 let n_out = plan.output_rows().len();
                 for slot in 0..n_out {
                     let row = count - 1 - plan.first_output - slot;
@@ -901,7 +931,7 @@ impl<'a> Step<'a> {
                     // Single contiguous DtoH + single sync for all output rows.
                     let (arenas, stride) = self.act_rows(count);
                     let stride = stride as usize;
-                    let flat = self.device.ms_read_act(arenas.start, count * stride)?;
+                    let flat = self.device.dev_ref().ms_read_act(arenas.start, count * stride)?;
                     let fout = ar.fout as usize;
                     for slot in 0..n_out {
                         let row = count - 1 - plan.first_output - slot;
@@ -916,11 +946,12 @@ impl<'a> Step<'a> {
             MsTickMode::Layer23Cut | MsTickMode::CodaCut | MsTickMode::Loop2Cut | MsTickMode::PreHeadHidden
         );
         if mode == MsTickMode::Logits || plan.tick % 32 == 0 {
-            self.device.check_experts()?;
+            self.device.dev().check_experts()?;
         }
         if !already_synced {
-            self.device.stream.synchronize()?;
+            self.device.dev().stream.synchronize()?;
         }
+        self.mirror_signal_bus()?;
         Ok((logits, l23_cuts, state_cuts))
     }
 
@@ -947,7 +978,8 @@ impl<'a> Step<'a> {
             flags,
             scale: lora_alpha / p.rank as f32,
         };
-        self.device.ms_lora_imsa(self.act_range(), &args, b)
+        let range = self.act_range();
+        self.device.dev().ms_lora_imsa(range, &args, b)
     }
 
     pub(super) fn ms_controllers(&mut self, jobs: &[CtrlJob], first: usize, tokens: usize) -> Result<()> {
@@ -958,7 +990,7 @@ impl<'a> Step<'a> {
             self.arena_index = i;
             for job in jobs {
                 let controller = (job.ctr - 8) as u8;
-                let down = self.device.imsa_adapter().and_then(|ad| {
+                let down = self.device.dev().imsa_adapter().and_then(|ad| {
                     ad.spec
                         .lora(visit, LoraSite::Ctrl(controller, 0))
                         .map(|p| (p, ad.spec.raw.lora_alpha))
@@ -974,7 +1006,7 @@ impl<'a> Step<'a> {
                         true,
                     )?;
                 }
-                let gf = self.device.imsa_adapter().and_then(|ad| {
+                let gf = self.device.dev().imsa_adapter().and_then(|ad| {
                     let g = ad.spec.lora(visit, LoraSite::Ctrl(controller, 1))?;
                     let f = ad.spec.lora(visit, LoraSite::Ctrl(controller, 2))?;
                     Some((g, f, ad.spec.raw.lora_alpha))
@@ -999,7 +1031,8 @@ impl<'a> Step<'a> {
                     m_off: job.m_off,
                     raw_off: job.res_out,
                 };
-                self.device.ms_ctrl_gf_imsa(self.act_range(), &args)?;
+                let range = self.act_range();
+                self.device.dev().ms_ctrl_gf_imsa(range, &args)?;
                 // Identity depth mix gives the existing 2304-wide RMSNorm.
                 let mut norm = self.mix_job(&[], -1, 1, &[job.res_out], &[job.norm_w]);
                 norm.n_s = 1;
@@ -1022,7 +1055,7 @@ impl<'a> Step<'a> {
         let ar = self.ar;
         let region = ar.rows(row..row + 1);
         self.weight = OUTPUT_SET;
-        self.device.bind(self.model, OUTPUT_SET)?;
+        self.device.dev().bind(self.model, OUTPUT_SET)?;
         let mix = self.mix_job(
             states,
             self.model.output_res_query as i32,
@@ -1032,7 +1065,7 @@ impl<'a> Step<'a> {
         );
         self.mix_in(KernelId::Mix, &[mix], 1, region.clone())?;
         let out_args = {
-            let ad = self.device.imsa_adapter().unwrap();
+            let ad = self.device.dev().imsa_adapter().unwrap();
             Output {
                 fin_off: ar.fout,
                 out_half_off: ar.finc,
@@ -1045,7 +1078,7 @@ impl<'a> Step<'a> {
                 head_w2_off: ad.spec.offsets.head_w2,
             }
         };
-        self.device
+        self.device.dev()
             .ms_prepare_output_imsa(region.clone(), &out_args)?;
         self.mv_in(
             &[Self::seg(
@@ -1057,9 +1090,9 @@ impl<'a> Step<'a> {
             0..ar.allocation_words(),
             0,
         )?;
-        let mut logits = self.device.read_logits(ar, self.model.n_vocab)?;
-        let hidden = self.device.ms_hidden(region.start + ar.fout as usize)?;
-        if let Some(ad) = self.device.imsa_adapter() {
+        let mut logits = self.device.dev().read_logits(ar, self.model.n_vocab)?;
+        let hidden = self.device.dev().ms_hidden(region.start + ar.fout as usize)?;
+        if let Some(ad) = self.device.dev().imsa_adapter() {
             ad.spec.patch_logits(&hidden, &mut logits);
         }
         Ok(logits)

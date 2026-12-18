@@ -157,6 +157,16 @@ impl Geometry {
         })
     }
 
+    /// Visits a pipeline split's shard 1 owns, as `(bank, index in bank, visit slot)`: the
+    /// rows of a snapshot image that only shard 1's replica holds.
+    #[cfg(feature = "serve")]
+    pub(super) fn replica_rows(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        (0..N_SLOT).filter_map(move |slot| {
+            (inkspren_core::traversal::shard_of(physical_layer(slot)) == 1)
+                .then_some((self.slots[slot].0, self.slots[slot].1, slot))
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn has_prefix_room(&self, pos: usize) -> bool {
         let rows = Self::capacities(pos);
@@ -454,6 +464,23 @@ impl Geometry {
         }
         self.cap = new;
         Ok(true)
+    }
+
+    /// Replays on a replica `device` the growth `from -> to` that shard 0 already made: the
+    /// same planes and layout, seeded from the replica's own old rows.
+    pub(super) fn resize_replica(
+        &mut self,
+        device: &mut Device,
+        from: [usize; 2],
+        to: [usize; 2],
+    ) -> Result<bool> {
+        let current = self.cap;
+        self.cap = from;
+        let grown = self.resize(device, to);
+        if !matches!(grown, Ok(true)) {
+            self.cap = current;
+        }
+        grown
     }
 }
 

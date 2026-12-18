@@ -26,7 +26,7 @@ impl Routed<'_> {
 }
 
 use super::abi::*;
-use super::arena::{Arena, Live, VecAlloc, ARGMAX_PARTS, N_VEC};
+use super::arena::{Arena, Live, VecAlloc, ARGMAX_PARTS};
 use super::KernelId;
 use inkspren_core::traversal::Blocks;
 use arrayvec::ArrayVec;
@@ -46,6 +46,28 @@ use std::ops::Range;
 
 mod controller;
 mod loopcd;
+#[cfg(all(feature = "rocm", feature = "iq3"))]
+pub(super) mod split;
+#[cfg(all(feature = "rocm", feature = "iq3"))]
+pub(crate) mod pipe;
+#[cfg(all(feature = "rocm", feature = "iq3"))]
+pub(crate) use pipe::PipeChunk;
+#[cfg(all(feature = "rocm", feature = "iq3"))]
+pub(crate) use pipe::{MIN_PIPE_ROWS, PIPE_DEPTH};
+#[cfg(all(feature = "rocm", feature = "iq3"))]
+pub(super) use split::Split;
+#[cfg(all(feature = "rocm", feature = "iq3"))]
+pub(crate) use split::PipeTrace;
+#[cfg(all(feature = "rocm", feature = "iq3"))]
+pub(super) fn trace_pipeline() -> bool {
+    split::trace_pipeline()
+}
+#[cfg(all(feature = "rocm", feature = "iq3"))]
+pub(crate) fn pipelined_prefill() -> bool {
+    split::pipelined_prefill()
+}
+#[cfg(not(all(feature = "rocm", feature = "iq3")))]
+pub(crate) type Split = crate::driver::ShardPair;
 #[cfg(any(feature = "rocm", feature = "cuda"))]
 mod multistream;
 pub(crate) use multistream::{Layer23CutRow, MsTickMode, StateCutRow};
@@ -61,7 +83,7 @@ pub(super) mod wavefront;
 use packed_dense::Projection;
 
 const SPLIT_TARGET: usize = 8;
-const TENSOR_QUERY_TILE: usize = 16;
+pub(crate) const TENSOR_QUERY_TILE: usize = 16;
 
 fn split_work(nkeys: usize) -> (usize, usize) {
     split_into(nkeys, SPLIT_TARGET)
@@ -80,9 +102,99 @@ fn image_row(images: &[ImageRows], pos: usize) -> Option<(&ImageRows, usize)> {
     images.iter().find_map(|rows| rows.row(pos).map(|row| (rows, row)))
 }
 
+/// The devices a step launches on: one, or the two shards of a pipeline split with the shard
+/// the next launch goes to. Borrowing `dev` takes only these handles, so the model, arena
+/// and cache stay free while a launch is built.
+pub(super) enum Shards<'a> {
+    Single(&'a mut Device),
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    Split { shard: usize, first: &'a mut Device, second: &'a mut Split },
+}
+
+impl<'a> Shards<'a> {
+    #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+    fn new(device: &'a mut Device, _split: Option<&'a mut Split>) -> Self {
+        Self::Single(device)
+    }
+
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    fn new(device: &'a mut Device, split: Option<&'a mut Split>) -> Self {
+        match split {
+            None => Self::Single(device),
+            Some(second) => Self::Split { shard: 0, first: device, second },
+        }
+    }
+
+    /// The device of the shard selected last; every per-visit launch goes through it.
+    #[inline]
+    fn dev(&mut self) -> &mut Device {
+        match self {
+            Self::Single(device) => device,
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            Self::Split { shard, first, second } => match shard {
+                1 => &mut second.device,
+                _ => first,
+            },
+        }
+    }
+
+    /// Shared twin of `dev`.
+    #[inline]
+    fn dev_ref(&self) -> &Device {
+        match self {
+            Self::Single(device) => device,
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            Self::Split { shard, first, second } => match shard {
+                1 => &second.device,
+                _ => first,
+            },
+        }
+    }
+
+    /// Whether this step runs the pipeline split.
+    #[inline]
+    fn is_split(&self) -> bool {
+        match self {
+            Self::Single(_) => false,
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            Self::Split { .. } => true,
+        }
+    }
+
+    /// The shard owning `layer` when a split runs and that is not the selected shard.
+    #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+    #[inline]
+    fn other_owner(&self, _layer: usize) -> Option<&Device> {
+        None
+    }
+
+    /// The shard owning `layer` when a split runs and that is not the selected shard.
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[inline]
+    fn other_owner(&self, layer: usize) -> Option<&Device> {
+        let Self::Split { shard, first, second } = self else {
+            return None;
+        };
+        match (inkspren_core::traversal::shard_of(layer), *shard) {
+            (1, 0) => Some(&second.device),
+            (0, 1) => Some(first),
+            _ => None,
+        }
+    }
+
+    /// Shard of the current visit's layer: 0 without a split, else `shard_of(layer)`.
+    #[inline]
+    fn select(&mut self, layer: usize) {
+        if let Self::Split { shard, .. } = self {
+            *shard = inkspren_core::traversal::shard_of(layer);
+        }
+    }
+}
+
 pub(super) struct Step<'a> {
     model: &'a RuntimeModel,
-    device: &'a mut Device,
+    /// The device(s) launches go to; `device.dev()` is the shard selected last.
+    device: Shards<'a>,
     cache: &'a Geometry,
     pager: Option<&'a mut super::cache::pager::Pager>,
     ar: Arena,
@@ -92,14 +204,39 @@ pub(super) struct Step<'a> {
     arena_index: usize,
     row_offset: usize,
     reuse_experts: bool,
-    generation: bool,
+    pub(crate) generation: bool,
+    /// Embedding tile row the whole-step graph reads (one per step in flight when staggered).
+    pub(crate) stage_slot: usize,
+    /// Staggered decode: another step's segments run on both shards between this one's, so
+    /// every crossing carries all live vectors, not only those stale on the far shard, and
+    /// no scatter is captured into a segment graph (the fixed staging buffer is shared).
+    pub(crate) carry_all: bool,
+    /// Staggered replay: per shard, the implant signal values of the member whose boundary
+    /// is crossed (no sequence is live then); `None` uses the device's own.
+    pub(crate) stagger_signals: Option<[Option<u64>; 2]>,
     recording: Option<(GraphBuilder, DecodeBindings)>,
+    /// Per shard, the uploaded step metadata words of a whole-step decode (split: one upload
+    /// per shard, each read only by that shard's kernels).
     #[cfg(all(feature = "rocm", feature = "iq3"))]
-    whole_meta: Option<[u32; 2]>,
+    whole_meta_at: Option<[[u32; 2]; 2]>,
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     draft_rows: usize,
+    /// First lease row of the chunk's draft taps (shard 1's lease and shard 0's mirror).
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    tap_row: usize,
+    /// Pipeline split: the forward being captured segment by segment, when one is.
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    split_capture: Option<split::SegmentCapture>,
+    /// Bit `tap`: that draft tap was written on the current shard of a split and not yet
+    /// carried to the head shard's lease.
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    taps_stale: u8,
+    /// The current shard's conv journal prefix (`VerifierPrefix`).
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     verifier_prefix: [u32; 3],
+    /// Per shard, the trial's journal prefix; `enter_shard` installs the shard's own.
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    verifier_journals: [[u32; 3]; 2],
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     verify_live: Option<verify_graph::LiveInputs>,
     #[cfg(all(feature = "rocm", feature = "iq3"))]
@@ -134,6 +271,12 @@ impl<'a> Step<'a> {
         }
     }
 
+    /// Step metadata words of the whole-step decode for the shard selected last.
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    pub(super) fn whole_meta(&self) -> Option<[u32; 2]> {
+        self.whole_meta_at.map(|meta| meta[self.device.index()])
+    }
+
     pub(super) fn is_decode_or_verify(&self) -> bool {
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         {
@@ -149,7 +292,8 @@ impl<'a> Step<'a> {
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         {
             self.verify_live.map_or([0, 0], |live| {
-                [live.proposals as u32, (live.proposals >> 32) as u32]
+                let proposals = live.proposals[self.device.index()];
+                [proposals as u32, (proposals >> 32) as u32]
             })
         }
         #[cfg(not(all(feature = "rocm", feature = "iq3")))]
@@ -161,13 +305,14 @@ impl<'a> Step<'a> {
     pub(super) fn new(
         model: &'a RuntimeModel,
         device: &'a mut Device,
+        split: Option<&'a mut Split>,
         cache: &'a Geometry,
         ar: Arena,
         prefill: PrefillPolicy,
     ) -> Self {
         Self {
             model,
-            device,
+            device: Shards::new(device, split),
             cache,
             pager: None,
             ar,
@@ -178,13 +323,24 @@ impl<'a> Step<'a> {
             row_offset: 0,
             reuse_experts: false,
             generation: false,
+            stage_slot: 0,
+            carry_all: false,
+            stagger_signals: None,
             recording: None,
             #[cfg(all(feature = "rocm", feature = "iq3"))]
-            whole_meta: None,
+            whole_meta_at: None,
             #[cfg(all(feature = "rocm", feature = "iq3"))]
             draft_rows: 0,
             #[cfg(all(feature = "rocm", feature = "iq3"))]
+            tap_row: 0,
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            split_capture: None,
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            taps_stale: 0,
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             verifier_prefix: [0; 3],
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            verifier_journals: [[0; 3]; 2],
             #[cfg(all(feature = "rocm", feature = "iq3"))]
             verify_live: None,
             #[cfg(all(feature = "rocm", feature = "iq3"))]
@@ -239,7 +395,7 @@ impl<'a> Step<'a> {
         let (arenas, arena_stride) = self.act_rows(positions.len());
         if let Some(tap) = self.l5_tap.as_deref_mut() {
             tap.record_l5(
-                self.device,
+                self.device.dev(),
                 positions.clone(),
                 arenas.clone(),
                 arena_stride,
@@ -247,7 +403,7 @@ impl<'a> Step<'a> {
             )?;
         }
         if let Some(inject) = self.l5_inject {
-            inject.apply_l5(self.device, positions, arenas, arena_stride, out)?;
+            inject.apply_l5(self.device.dev(), positions, arenas, arena_stride, out)?;
         }
         Ok(())
     }
@@ -261,8 +417,8 @@ impl<'a> Step<'a> {
         arena_stride: u32,
         xk_off: u32,
     ) -> Result<()> {
-        let stream = self.device.stream.clone();
-        let Some(idx) = self.device.indexer.as_mut() else {
+        let stream = self.device.dev().stream.clone();
+        let Some(idx) = self.device.dev().indexer.as_mut() else {
             return Ok(());
         };
         if idx.visit_index(slot).is_none() {
@@ -356,7 +512,7 @@ impl<'a> Step<'a> {
                 kv,
             )
         };
-        let tensor = self.device.has_wmma() && rows >= 16;
+        let tensor = self.device.dev().has_wmma() && rows >= 16;
         let (history, current, grid) = if tensor {
             (
                 KernelId::PagedTensorHistory,
@@ -373,7 +529,7 @@ impl<'a> Step<'a> {
         pager.check_start(slot, pos)?;
         let kv8 = self.cache.encoding().is_kv8();
         issue(
-            self.device,
+            self.device.dev(),
             KernelId::PagedKvPrepare,
             &args,
             (NKV, 1, 1),
@@ -398,7 +554,7 @@ impl<'a> Step<'a> {
             for (first, count) in windows(origin.div_ceil(TILE_ROWS) + page_index) {
                 let multi = MultiArgs::new(args, origin, prefix, first, count, 0);
                 let (table, scratch) = pager.window(slot);
-                self.device
+                self.device.dev()
                     .paged_window(&multi, count, act.clone(), table, scratch, v8)?;
             }
             start = (origin + page_index * TILE_ROWS).min(pos);
@@ -414,7 +570,7 @@ impl<'a> Step<'a> {
                     vector_words,
                 );
                 issue(
-                    self.device,
+                    self.device.dev(),
                     history,
                     &args.history(tile, start == 0),
                     grid,
@@ -424,14 +580,14 @@ impl<'a> Step<'a> {
             }
         }
         for i in page_index..pager.page_count(slot) {
-            let (page, n, packed) = pager.page(self.device, slot, i, i % 2)?;
+            let (page, n, packed) = pager.page(self.device.dev(), slot, i, i % 2)?;
             let reader = match (packed, tensor) {
                 (true, true) => KernelId::PagedTensorHistoryV8,
                 (true, false) => KernelId::PagedAttnHistoryV8,
                 (false, _) => history,
             };
             issue(
-                self.device,
+                self.device.dev(),
                 reader,
                 &args.history(HistoryTile::packed(start, n, vector_words), start == 0),
                 grid,
@@ -440,10 +596,10 @@ impl<'a> Step<'a> {
             start += n;
         }
         assert_eq!(start, pos);
-        issue(self.device, current, &args.current(start == 0), grid, None)?;
+        issue(self.device.dev(), current, &args.current(start == 0), grid, None)?;
         if !tensor {
             issue(
-                self.device,
+                self.device.dev(),
                 KernelId::PagedAttnFinish,
                 &args,
                 (NH, rows, 1),
@@ -452,14 +608,14 @@ impl<'a> Step<'a> {
         }
         if !kv8 {
             issue(
-                self.device,
+                self.device.dev(),
                 KernelId::PagedKvPack,
                 &args.pack(0),
                 (rows, NKV, 1),
                 Some(&mut pager.current),
             )?;
         }
-        pager.commit(self.device, slot, pos..pos + rows)
+        pager.commit(self.device.dev(), slot, pos..pos + rows)
     }
 
     fn wht_attention(
@@ -493,12 +649,12 @@ impl<'a> Step<'a> {
         let kv8 = encoding.is_kv8();
         let vw = encoding.vector_words();
         if hybrid {
-            pool.import_until(self.device, overhead, slot, [k, v, cap], pos, encoding, false)?;
+            pool.import_until(self.device.dev(), overhead, slot, [k, v, cap], pos, encoding, false)?;
         } else {
             assert_eq!(pool.visits[slot].rows, pos);
-            pool.reserve(self.device, overhead, slot, end)?;
+            pool.reserve(self.device.dev(), overhead, slot, end)?;
         }
-        let stream = self.device.stream.clone();
+        let stream = self.device.dev().stream.clone();
         let launch = |device: &mut Device,
                       name,
                       args: &ArgPack,
@@ -531,14 +687,14 @@ impl<'a> Step<'a> {
             valid_rows: 0,
             first_row: 0,
             row_count: 0,
-            dc_mean: pool.dc_mean_addr(self.device, slot),
+            dc_mean: pool.dc_mean_addr(self.device.dev(), slot),
         };
         let packed = |a| ArgPack::new(&[a]);
         let fused_prepare = cfg!(feature = "rocm")
             && !hybrid
             && journal == [0; 3]
             && rows >= 16
-            && (pos > 0 || !self.device.sparse.wht_dc_mean);
+            && (pos > 0 || !self.device.dev().sparse.wht_dc_mean);
         if !fused_prepare {
             let prepare = (KernelId::PagedKvPrepare, ArgPack::new(&[base]));
             #[cfg(all(feature = "rocm", feature = "iq3"))]
@@ -546,7 +702,7 @@ impl<'a> Step<'a> {
                 (KernelId::PagedKvPreparePrefix, ArgPack::with_prefix(&base, journal))
             };
             issue(
-                self.device,
+                self.device.dev(),
                 prepare.0,
                 &prepare.1,
                 (NKV as u32, 1, 1),
@@ -554,10 +710,10 @@ impl<'a> Step<'a> {
             )?;
         }
         if pos == 0 {
-            if let Some(addr) = pool.ensure_dc_mean_buf(self.device, slot)? {
+            if let Some(addr) = pool.ensure_dc_mean_buf(self.device.dev(), slot)? {
                 prepared.dc_mean = addr;
                 issue(
-                    self.device,
+                    self.device.dev(),
                     KernelId::WhtComputeDcMeanArena,
                     &packed(prepared),
                     (NKV as u32, 1, 1),
@@ -577,19 +733,19 @@ impl<'a> Step<'a> {
                 let count = (pos - first).min(RAW_TILE).min(cap - ring);
                 let tile = HistoryTile::prefix(first, count, k + ring * vw, v + ring * vw,
                                                cap * vw, vw);
-                issue(self.device, KernelId::PagedAttnHistory,
+                issue(self.device.dev(), KernelId::PagedAttnHistory,
                       &ArgPack::new(&[base.history(tile, first == start)]), grid, None)?;
                 first += count;
             }
-            issue(self.device, KernelId::PagedAttnCurrent,
+            issue(self.device.dev(), KernelId::PagedAttnCurrent,
                   &ArgPack::new(&[base.current(pos == start)]), grid, None)?;
             let (ptr, guard) = recent.states.device_ptr_mut(&stream);
             let args = ArgPack::new(&[RecentArgs::new(base, ptr as usize, slot)]);
-            issue(self.device, KernelId::WhtRecentSave, &args, (NH as u32, rows as u32, 1), None)?;
+            issue(self.device.dev(), KernelId::WhtRecentSave, &args, (NH as u32, rows as u32, 1), None)?;
             Some((args, guard))
         } else { None };
         issue(
-            self.device,
+            self.device.dev(),
             KernelId::WhtQuery,
             &packed(prepared),
             head_grid,
@@ -624,7 +780,7 @@ impl<'a> Step<'a> {
         let salsa_oracle = &mut pool.salsa_oracle;
         let cross_pass = if rows <= 8 {
             if let Some(s) = &mut pool.selection {
-                s.prepare_cross_pass(self.device, slot, far_pages(pos))?
+                s.prepare_cross_pass(self.device.dev(), slot, far_pages(pos))?
             } else {
                 None
             }
@@ -1047,17 +1203,17 @@ impl<'a> Step<'a> {
             Ok(())
         };
         if let Some(s) = &mut pool.selection {
-            s.dispatch(self.device, slot, pos, rows, prepared, |device, args| {
+            s.dispatch(self.device.dev(), slot, pos, rows, prepared, |device, args| {
                 attend(device, Some(args))
             })?;
         } else {
-            attend(self.device, None)?;
+            attend(self.device.dev(), None)?;
         }
         drop((table_guard, partial_guard));
         if let Some((args, guard)) = recent {
-            issue(self.device, KernelId::WhtRecentFinish, &args, (NH as u32, rows as u32, 1), None)?;
+            issue(self.device.dev(), KernelId::WhtRecentFinish, &args, (NH as u32, rows as u32, 1), None)?;
             let tile = HistoryTile::prefix(0, cap, k, v, cap * vw, vw);
-            issue(self.device, KernelId::PagedKvCommitRecent,
+            issue(self.device.dev(), KernelId::PagedKvCommitRecent,
                   &ArgPack::new(&[base.commit_recent(tile)]), head_grid, None)?;
             drop(guard);
         } else {
@@ -1068,7 +1224,7 @@ impl<'a> Step<'a> {
 
     // The Inkling2 embedding graph applies token RMSNorm only to looked-up tokens.
     fn media_residual(&mut self, image: &ImageRows, row: usize) -> Result<()> {
-        self.device.stage_media_row(self.ar, self.arena_index, image, row)
+        self.device.dev().stage_media_row(self.ar, self.arena_index, image, row)
     }
 
     fn embed(&mut self, pos: usize, tile_row: usize) -> Result<()> {
@@ -1076,7 +1232,11 @@ impl<'a> Step<'a> {
         self.weight = EMBED_SET;
         // Stride zero makes the existing kernel use the selected tile row, not the token ID.
         let embed = EmbedArgs {
-            emb_lo: tile_row as u32 * model.tok_embd.row_bytes,
+            emb_lo: crate::model::embedding::EmbeddingStage::step_offset(
+                tile_row,
+                model.tok_embd.row_bytes as usize,
+                if cfg!(all(feature = "rocm", feature = "iq3")) { 8 } else { 0 },
+            ) as u32,
             emb_hi: 0,
             row_bytes: 0,
             norm_off: model.tok_norm,
@@ -1122,25 +1282,29 @@ impl<'a> Step<'a> {
         generation: bool,
     ) -> Result<()> {
         // Recorded graphs launch without rebinding; one bind covers the whole step.
-        self.device.stream.context().bind_to_thread()?;
+        self.device.select(0);
+        self.device.dev().stream.context().bind_to_thread()?;
         self.generation = generation;
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         if logits
             && generation
-            && (argmax || self.device.implants.has_verify_transaction())
+            && (argmax || self.device.dev_ref().implants.has_verify_transaction())
             && self.can_capture_whole()
         {
-            return self.decode_whole(pos, token, argmax);
+            self.decode_whole(pos, token, argmax)?;
+            return self.mirror_signal_bus();
         }
-        self.device.stage_embedding(self.model, &[token])?;
-        self.decode_body(pos, logits, argmax)
+        self.device.dev().stage_embedding(self.model, &[token])?;
+        self.decode_body(pos, logits, argmax)?;
+        self.mirror_signal_bus()
     }
 
     fn decode_body(&mut self, pos: usize, logits: bool, argmax: bool) -> Result<()> {
-        self.embed(pos, 0)?;
-        let mut va = VecAlloc { next: 1, n: N_VEC };
+        self.embed(pos, self.stage_slot)?;
+        let mut va = VecAlloc::new();
         let (cur, mut blocks) =
             inkspren_core::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
+                self.enter_shard(visit.layer, cur, blocks, pinned, &mut va, 0..1)?;
                 #[cfg(all(feature = "rocm", feature = "iq3"))]
                 self.draft_enter(visit, cur)?;
                 self.loopcd_before(visit, 1, pos, blocks, cur)?;
@@ -1169,8 +1333,9 @@ impl<'a> Step<'a> {
         cancel: Option<&dyn Fn() -> bool>,
         images: &[ImageRows],
     ) -> Result<()> {
-        self.device.stage_embedding(self.model, ids)?;
-        self.prefill_body(start, ids.len(), emit, readout, cancel, images, false)
+        self.device.dev().stage_embedding(self.model, ids)?;
+        self.prefill_body(start, ids.len(), emit, readout, cancel, images, false)?;
+        self.mirror_signal_bus()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1193,7 +1358,7 @@ impl<'a> Step<'a> {
             && self.indexer_tap.is_none()
             && self.l5_tap.is_none()
             && self.l5_inject.is_none()
-            && self.device.indexer.is_none()
+            && self.device.dev().indexer.is_none()
         {
             self.try_prefill_graph(positions.clone(), cancel)?
         } else {
@@ -1205,6 +1370,7 @@ impl<'a> Step<'a> {
             Some(result) => result,
             None => self.prefill_trunk(positions.clone(), first_readout, cancel, images)?,
         };
+        self.trace_segment_end();
         let last = positions.end - 1;
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         self.draft_head(cur, &mut blocks)?;
@@ -1213,8 +1379,26 @@ impl<'a> Step<'a> {
             blocks.push(cur);
             return self.verify_output(live, positions, &blocks);
         }
+        self.prefill_heads(start, last, cur, &mut blocks, emit, readout, all_argmax, first_readout)
+    }
+
+    /// Head projections a wide chunk needs after its last visit: the draft head input, every
+    /// requested readout row (and argmax), and the emitted logits of the last position. Rows
+    /// are the chunk's arena rows (`row_offset`).
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_heads(
+        &mut self,
+        start: usize,
+        last: usize,
+        cur: usize,
+        blocks: &mut Blocks,
+        emit: bool,
+        mut readout: Option<&mut LogitReadout<'_>>,
+        all_argmax: bool,
+        first_readout: Option<usize>,
+    ) -> Result<()> {
+        let row = self.row_offset;
         if all_argmax || first_readout.is_some_and(|first| first <= last) {
-            let mut readout = readout;
             let first = if all_argmax {
                 start
             } else {
@@ -1222,9 +1406,9 @@ impl<'a> Step<'a> {
             };
             blocks.push(cur);
             for pos in first..=last {
-                self.project_head(last - pos, &blocks)?;
+                self.project_head(row + last - pos, &blocks)?;
                 if let Some(readout) = readout.as_deref_mut().filter(|r| r.first <= pos) {
-                    readout.read(self.device, self.ar, pos)?;
+                    readout.read(self.device.dev(), self.ar, pos)?;
                 }
                 if all_argmax {
                     self.write_argmax(pos, self.ar.logits)?;
@@ -1233,9 +1417,17 @@ impl<'a> Step<'a> {
             blocks.pop();
         }
         if emit {
-            self.output(last, cur, &mut blocks, true)?;
+            self.output(last, cur, blocks, true)?;
         }
         Ok(())
+    }
+
+    /// Ends the traced segment of a split prefill on the shard selected last (`INKSPREN_TRACE_PIPELINE`).
+    fn trace_segment_end(&mut self) {
+        let (shard, stream) = (self.device.index(), self.device.dev_ref().stream.clone());
+        if let Some(trace) = self.device.trace_mut() {
+            trace.finish(shard, &stream);
+        }
     }
 
     #[cfg(all(feature = "rocm", feature = "iq3"))]
@@ -1246,11 +1438,11 @@ impl<'a> Step<'a> {
     ) -> Result<Option<(usize, Blocks)>> {
         use super::prefill_graph::Shape;
         let rows = positions.len();
-        if self.pager.is_some() || rows < 512 {
+        if self.device.is_split() || self.pager.is_some() || rows < 512 {
             return Ok(None);
         }
-        let stream = self.device.stream.clone();
-        let Some(graph) = self.device.prefill_graph_mut() else { return Ok(None); };
+        let stream = self.device.dev().stream.clone();
+        let Some(graph) = self.device.dev().prefill_graph_mut() else { return Ok(None); };
         let tail = rows % super::prefill::ATTENTION_PREFILL_WIDTH;
         let last = positions.end;
         let short = if (1..TENSOR_QUERY_TILE).contains(&tail) {
@@ -1262,7 +1454,7 @@ impl<'a> Step<'a> {
         super::prefill::check_cancelled(cancel)?;
         graph.begin(&stream, shape)?;
         let body = self.prefill_trunk(positions, None, cancel, &[]);
-        let graph = self.device.prefill_graph_mut().unwrap();
+        let graph = self.device.dev().prefill_graph_mut().unwrap();
         let result = match body {
             Ok(value) => value,
             Err(error) => {
@@ -1284,20 +1476,20 @@ impl<'a> Step<'a> {
 
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     fn cut_prefill_graph(&mut self) -> Result<()> {
-        if self.device.prefill_graph_active() {
-            let stream = self.device.stream.clone();
-            self.device.prefill_graph_mut().unwrap().cut(&stream)?;
+        if self.device.dev_ref().prefill_graph_active() {
+            let stream = self.device.dev_ref().stream.clone();
+            self.device.dev().prefill_graph_mut().unwrap().cut(&stream)?;
         }
         Ok(())
     }
 
     fn prefill_checkpoint(&self, cancel: Option<&dyn Fn() -> bool>) -> Result<()> {
         #[cfg(all(feature = "rocm", feature = "iq3"))]
-        if self.device.prefill_graph_active() {
+        if self.device.dev_ref().prefill_graph_active() {
             // Recording and plan checks have no outstanding launches for this chunk.
             return super::prefill::check_cancelled(cancel);
         }
-        super::prefill::checkpoint(&self.device.stream, cancel)
+        super::prefill::checkpoint(&self.device.dev_ref().stream, cancel)
     }
 
     fn prefill_trunk(
@@ -1344,10 +1536,15 @@ impl<'a> Step<'a> {
                 }
             }
         }
-        let mut va = VecAlloc { next: 1, n: N_VEC };
+        let first_stream = self.device.shard_ref(0).expect("shard 0").stream.clone();
+        if let Some(trace) = self.device.trace_mut() {
+            trace.begin(&first_stream);
+        }
+        let mut va = VecAlloc::new();
         let grouped = self.prefill.batches_experts();
         let mut routed = Vec::with_capacity(if grouped && !group_ffn_prep { positions.len() } else { 0 });
         inkspren_core::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
+                self.enter_shard(visit.layer, cur, blocks, pinned, &mut va, 0..positions.len())?;
                 #[cfg(all(feature = "rocm", feature = "iq3"))]
                 self.draft_enter(visit, cur)?;
                 self.loopcd_before(visit, positions.len(), positions.start, blocks, cur)?;
@@ -1381,7 +1578,7 @@ impl<'a> Step<'a> {
                         self.arena_index = last - pos;
                         self.layer_attention_head(visit, cur, blocks, msg)?;
                     }
-                    if self.device.indexer.is_some() {
+                    if self.device.dev().indexer.is_some() {
                         let (arenas, arena_stride) = self.act_rows(positions.len());
                         self.project_indexer_keys(
                             visit.slot,
@@ -1447,8 +1644,8 @@ impl<'a> Step<'a> {
         };
         self.go_in(KernelId::Argmax1, &am, (ARGMAX_PARTS, 1, 1), 1024, act.clone(), 0)?;
         #[cfg(all(feature = "rocm", feature = "iq3"))]
-        if let Some(live) = self.verify_live {
-            return self.whole_argmax(am, live.meta_at(pos), act);
+            if let Some(live) = self.verify_live {
+            return self.whole_argmax(am, live.meta_at(pos, self.device.index()), act);
         }
         self.go_in(KernelId::Argmax2, &am, (1, 1, 1), 32, act, 0)
     }
@@ -1490,7 +1687,7 @@ impl<'a> Step<'a> {
         let capturing_paged = self.paged_capture.is_some();
         #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         let capturing_paged = false;
-        if !self.model.layers[visit.layer].swa && self.device.indexer.is_some() && !capturing_paged {
+        if !self.model.layers[visit.layer].swa && self.device.dev().indexer.is_some() && !capturing_paged {
             let (arenas, arena_stride) = self.act_rows(positions.len());
             self.project_indexer_keys(
                 visit.slot,
@@ -1502,10 +1699,10 @@ impl<'a> Step<'a> {
             )?;
         }
         if !self.model.layers[visit.layer].swa && self.indexer_tap.is_some() {
-            self.device.load_wht()?;
+            self.device.dev().load_wht()?;
             let rows = positions.len();
             let (arenas, arena_stride) = self.act_rows(rows);
-            let stream = self.device.stream.clone();
+            let stream = self.device.dev().stream.clone();
             let pack_args = self
                 .indexer_tap
                 .as_deref_mut()
@@ -1521,7 +1718,7 @@ impl<'a> Step<'a> {
             )?;
             if let Some(tap) = self.indexer_tap.as_deref_mut() {
                 tap.record_full_visit(
-                    self.device,
+                    self.device.dev(),
                     self.model,
                     self.ar,
                     visit,
@@ -1575,7 +1772,7 @@ impl<'a> Step<'a> {
     ) -> Result<()> {
         debug_assert_eq!(self.arena_index, 0);
         blocks.push(cur);
-        self.project_head(0, blocks)?;
+        self.project_head(self.row_offset, blocks)?;
         if argmax {
             let ar = self.ar;
             let act = 0..ar.allocation_words();
@@ -1589,7 +1786,7 @@ impl<'a> Step<'a> {
             };
             self.go_in(KernelId::Argmax1, &am, (ARGMAX_PARTS, 1, 1), 1024, act.clone(), 0)?;
             #[cfg(all(feature = "rocm", feature = "iq3"))]
-            if let Some(meta) = self.whole_meta {
+            if let Some(meta) = self.whole_meta() {
                 return self.whole_argmax(am, meta, act);
             }
             self.go_in(KernelId::Argmax2, &am, (1, 1, 1), 32, act, 0)?;
@@ -1606,7 +1803,7 @@ impl<'a> Step<'a> {
         let input = ar.rows(rows.clone());
         debug_assert!(input.end <= ar.logits as usize);
         self.weight = OUTPUT_SET;
-        self.device.bind(model, OUTPUT_SET)?;
+        self.device.dev().bind(model, OUTPUT_SET)?;
         let mut job = self.mix_job(
             states,
             model.output_res_query as i32,
@@ -1634,7 +1831,7 @@ impl<'a> Step<'a> {
     fn project_mixed_head(&mut self, fout: u32) -> Result<()> {
         let model = self.model;
         let ar = self.ar;
-        self.device.project_policy(fout as usize)?;
+        self.device.dev().project_policy(fout as usize)?;
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         if model.output.ty == inkspren_core::gguf::T_Q5_K {
             let head = &model.output;
@@ -1733,7 +1930,7 @@ impl<'a> Step<'a> {
             shared_mem_bytes,
         };
         if let Some((graph, bindings)) = &mut self.recording {
-            self.device.add_decode_node(
+            self.device.dev().add_decode_node(
                 graph,
                 bindings,
                 name,
@@ -1744,7 +1941,7 @@ impl<'a> Step<'a> {
                 act_range.start,
             )
         } else {
-            self.device
+            self.device.dev()
                 .dispatch(name, args, config, self.weight, self.sliding, act_range)
         }
     }
@@ -1935,7 +2132,7 @@ impl<'a> Step<'a> {
     ) -> Result<()> {
         #[cfg(any(feature = "rocm", all(test, all(feature = "cuda", feature = "iq3"))))]
         if self.ms_rows.is_some()
-            && self.device.imsa_adapter().is_some_and(|ad| {
+            && self.device.dev().imsa_adapter().is_some_and(|ad| {
                 let visit = self.ms_visit.expect("multistream visit");
                 jobs.iter().any(|job| {
                     let c = (job.ctr - 8) as u8;
@@ -1958,7 +2155,7 @@ impl<'a> Step<'a> {
         // For prefill (T >= 16), project all gain/forget matrices through MvQ8Wmma in one
         // batched tensor-core launch into dead arena scratch, then run one register-only
         // post+RMSNorm pass instead of reading controller weights once per token.
-        if self.device.has_wmma()
+        if self.device.dev().has_wmma()
             && self.prefill.is_fast()
             && !self.generation
             && tokens >= 16
@@ -2055,29 +2252,32 @@ impl<'a> Step<'a> {
         self.layer_attention_head(visit, cur, blocks, msg)?;
         // No route-dependent copies in this region. A staged set aliases the
         // next cold bind, so only a stable per-layer allocation can be recorded.
-        let recordable = self.generation && self.device.can_record_decode(self.weight);
+        let recordable = self.generation
+            && !self.device.is_split()
+            && self.device.dev().can_record_decode(self.weight);
         #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
         let recordable = recordable && self.shared_history.is_none();
         #[cfg(all(feature = "rocm", feature = "iq3"))]
-        let recordable = recordable && self.whole_meta.is_none();
-        let hit = recordable && self.device.decode_graphs().unwrap()[visit.slot].is_some();
+        let recordable = recordable && self.whole_meta_at.is_none();
+        let hit = recordable && self.device.dev().decode_graphs().unwrap()[visit.slot].is_some();
         if hit {
             return self.replay_decode_graph(pos, visit, cur, blocks, va);
         }
         let (mid, output) = self.attention_tail_layout(pos, visit, cur, blocks, va, pinned)?;
         self.pre_attn_out_proj(visit)?;
         if recordable {
-            let bindings = self.device.decode_bindings(self.weight, self.sliding);
-            self.recording = Some((GraphBuilder::new(&self.device.stream)?, bindings));
+            let bindings = self.device.dev().decode_bindings(self.weight, self.sliding);
+            self.recording = Some((GraphBuilder::new(&self.device.dev().stream)?, bindings));
         }
         let submitted =
             self.after_attention(pos, visit, (mid, output), blocks, msg.is_some(), va, pinned);
         if let Some((builder, _)) = self.recording.take() {
             let routed = submitted?;
             assert_eq!(builder.node_count(), if msg.is_some() { 6 } else { 4 });
-            let graph = builder.finish(routed, va.next)?;
+            let nodes = builder.node_count();
+            let graph = builder.finish(routed, va.next, nodes)?;
             let routed = graph.route;
-            let graph = self.device.decode_graphs().unwrap()[visit.slot].insert(graph);
+            let graph = self.device.dev().decode_graphs().unwrap()[visit.slot].insert(graph);
             graph.launch()?;
             Ok(routed)
         } else {
@@ -2101,7 +2301,7 @@ impl<'a> Step<'a> {
             blocks.push(cur);
         }
         self.pre_attn_out_proj(visit)?;
-        let graph = self.device.decode_graphs().unwrap()[visit.slot].as_ref().unwrap();
+        let graph = self.device.dev().decode_graphs().unwrap()[visit.slot].as_ref().unwrap();
         graph.launch()?;
         va.next = graph.next_vec;
         Ok(graph.route)
@@ -2126,9 +2326,9 @@ impl<'a> Step<'a> {
     fn pre_attn_out_rows(&mut self, visit: Visit, base_off: u32, stride: u32, width: u32) -> Result<()> {
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         if self.patch_trial() {
-            return self.device.scale_verify_heads(visit.layer, visit.slot, base_off, stride, width);
+            return self.device.dev().scale_verify_heads(visit.layer, visit.slot, base_off, stride, width);
         }
-        self.device.run_pre_attn_out_proj(visit.layer, visit.slot, self.generation, base_off, stride, width)
+        self.device.dev().run_pre_attn_out_proj(visit.layer, visit.slot, self.generation, base_off, stride, width)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2161,7 +2361,7 @@ impl<'a> Step<'a> {
 
     fn bind_attention(&mut self, ip: usize) -> Result<()> {
         self.weight = ip;
-        self.device.bind(self.model, ip)?;
+        self.device.dev().bind(self.model, ip)?;
         self.sliding = self.model.layers[ip].swa;
         Ok(())
     }
@@ -2284,9 +2484,13 @@ impl<'a> Step<'a> {
         } else {
             self.mv_rows(&segs, rows)?;
         }
-        if self.device.has_persona_attn_proj(visit.layer) {
+        if self.device.dev().has_persona_attn_proj(visit.layer) {
             let (arenas, arena_stride) = self.act_rows(rows);
-            self.device.run_post_attn_proj(
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            let trial = self.patch_trial();
+            #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+            let trial = false;
+            self.device.dev().run_post_attn_proj(
                 visit.layer,
                 arenas.start as u32,
                 arena_stride,
@@ -2298,7 +2502,7 @@ impl<'a> Step<'a> {
                 ar.sink,
                 ar.k,
                 ar.v,
-                self.patch_trial(),
+                trial,
             )?;
         }
         Ok(())
@@ -2323,7 +2527,7 @@ impl<'a> Step<'a> {
 
     fn mv_q8_projection(&mut self, segs: &[Seg], tokens: usize) -> Result<()> {
         let (arenas, stride) = self.act_rows(tokens);
-        let covered = if self.device.has_wmma()
+        let covered = if self.device.dev().has_wmma()
             && self.ms_strict_width.is_none()
             && stride.is_multiple_of(4)
         {
@@ -2517,17 +2721,21 @@ impl<'a> Step<'a> {
     }
 
     fn attention_post(&mut self, _pos: usize, visit: Visit, so: Seg) -> Result<()> {
-        if self.device.has_persona_wo(visit.layer) {
+        if self.device.dev().has_persona_wo(visit.layer) {
             let raw = Seg { epi: 0, ..so };
             self.mv(&[raw])?;
             let base = self.act_range().start as u32;
-            self.device.run_post_attn_out_proj(
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            let trial = self.patch_trial();
+            #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+            let trial = false;
+            self.device.dev().run_post_attn_out_proj(
                 visit.layer,
                 base + raw.in_off,
                 base + raw.out_off,
                 0,
                 1,
-                self.patch_trial(),
+                trial,
             )?;
             let args = AttnPostArgs {
                 out_off: so.out_off,
@@ -2544,7 +2752,7 @@ impl<'a> Step<'a> {
     }
 
     fn attention_and_combine(&mut self, pos: usize, visit: Visit) -> Result<()> {
-        if !self.sliding && self.device.indexer.is_some() {
+        if !self.sliding && self.device.dev().indexer.is_some() {
             let arenas = self.act_range();
             self.project_indexer_keys(visit.slot, pos, 1, arenas, 0, self.last_attn_xin[1])?;
         }
@@ -2552,7 +2760,7 @@ impl<'a> Step<'a> {
             return self.paged_attention(visit.slot, self.attention_args(pos, visit), 1, 1);
         }
         #[cfg(all(feature = "rocm", feature = "iq3"))]
-        if let Some(meta) = self.whole_meta {
+        if let Some(meta) = self.whole_meta() {
             return self.whole_attention(visit, meta);
         }
         #[cfg(feature = "cuda")]
@@ -2646,7 +2854,7 @@ impl<'a> Step<'a> {
         if let Some(master) = self.shared_history {
             let args = master.attention_args(aa, visit.slot);
             let act_range = self.act_range();
-            self.device
+            self.device.dev()
                 .dispatch_shared_attention(master.bank(self.sliding), &args, act_range)?;
             return Ok(aa.nsplit);
         }
@@ -2722,7 +2930,7 @@ impl<'a> Step<'a> {
         let width = {
             let swa = self.model.layers[visit.layer].swa;
             let cap = self.cache.slot(visit.slot).2 as usize;
-            let tensor_wide = self.device.has_wmma()
+            let tensor_wide = self.device.dev().has_wmma()
                 && !self.is_verify_live()
                 && (swa || self.pager.is_none())
                 && positions.len() >= TENSOR_QUERY_TILE
@@ -2734,7 +2942,7 @@ impl<'a> Step<'a> {
             let wht_wide = !self.is_verify_live()
                 && !swa
                 && query_start == positions.start
-                && (positions.start > 0 || !self.device.sparse.wht_dc_mean)
+                && (positions.start > 0 || !self.device.dev().sparse.wht_dc_mean)
                 && self.pager.as_ref().is_some_and(|p| {
                     p.wht.as_ref().is_some_and(|w| {
                         w.recent.is_none() && w.mode == super::cache::pager::wht::Mode::Kv4
@@ -2778,11 +2986,11 @@ impl<'a> Step<'a> {
         let fused_post = self.prefill.is_fast()
             && !par_post
             && (2..=4).contains(&tokens)
-            && !self.device.has_persona_wo(visit.layer)
+            && !self.device.dev().has_persona_wo(visit.layer)
             && {
                 #[cfg(all(feature = "rocm", feature = "iq3"))]
                 {
-                    !self.device.prefill_graph_active()
+                    !self.device.dev().prefill_graph_active()
                 }
                 #[cfg(not(all(feature = "rocm", feature = "iq3")))]
                 {
@@ -2820,15 +3028,19 @@ impl<'a> Step<'a> {
         } else {
             self.mv_rows(&[raw], tokens)?;
         }
-        if self.device.has_persona_wo(visit.layer) {
+        if self.device.dev().has_persona_wo(visit.layer) {
             let (arenas, arena_stride) = self.act_rows(tokens);
-            self.device.run_post_attn_out_proj(
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            let trial = self.patch_trial();
+            #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+            let trial = false;
+            self.device.dev().run_post_attn_out_proj(
                 visit.layer,
                 arenas.start as u32 + raw.in_off,
                 arenas.start as u32 + raw.out_off,
                 arena_stride,
                 tokens as u32,
-                self.patch_trial(),
+                trial,
             )?;
         }
         let (arenas, arena_stride) = self.act_rows(tokens);
@@ -2940,7 +3152,7 @@ impl<'a> Step<'a> {
             } else {
                 positions.end <= cap
             };
-        let tensor = self.device.has_wmma() && grouped && tokens >= TENSOR_QUERY_TILE && (!swa || cap == EXT);
+        let tensor = self.device.dev().has_wmma() && grouped && tokens >= TENSOR_QUERY_TILE && (!swa || cap == EXT);
         if grouped {
             self.grouped_attention(
                 positions.clone(),
@@ -3292,7 +3504,7 @@ impl<'a> Step<'a> {
         }
         let out = va.alloc(live);
         let (pad0, pad1) = if self.is_decode_or_verify() {
-            self.device.stage_moe_pack(slot)
+            self.device.dev().stage_moe_pack(slot)
         } else {
             (0, 0)
         };
@@ -3335,9 +3547,9 @@ impl<'a> Step<'a> {
             return self.iq3_experts(_slot, Routed::Uniform(moe), 1, 1);
         }
         let route = self.act_range().start + moe.sel_off as usize;
-        let q4_sensor = self.generation && self.device.moe_hook_active(self.weight, _slot, true);
+        let q4_sensor = self.generation && self.device.dev().moe_hook_active(self.weight, _slot, true);
         let act_off = self.act_range().start + moe.act_off as usize;
-        if let Some(hot) = self.device.stage_experts(
+        if let Some(hot) = self.device.dev().stage_experts(
             self.model,
             self.weight,
             route,
@@ -3347,7 +3559,7 @@ impl<'a> Step<'a> {
             let args = super::abi::HotArgs { hot, moe: *moe };
             self.go(KernelId::MoeGuHot, &args, (self.model.ff / 4, TOPK, 1), 128)?;
             if q4_sensor {
-                self.device.run_q4_moe_sensors_decode(
+                self.device.dev().run_q4_moe_sensors_decode(
                     self.weight,
                     _slot,
                     route as u32,
@@ -3358,7 +3570,7 @@ impl<'a> Step<'a> {
         }
         self.expert_gate_up(moe)?;
         if q4_sensor {
-            self.device.run_q4_moe_sensors_decode(
+            self.device.dev().run_q4_moe_sensors_decode(
                 self.weight,
                 _slot,
                 route as u32,
@@ -3379,7 +3591,7 @@ impl<'a> Step<'a> {
 
     fn expert_gate_up(&mut self, moe: &MoeArgs) -> Result<()> {
         #[cfg(feature = "cuda")]
-        if let Some(q8) = self.ar.q8.filter(|_| self.device.q8_experts()) {
+        if let Some(q8) = self.ar.q8.filter(|_| self.device.dev().q8_experts()) {
             let q8_off = self.quantize_q8_groups(q8, moe.x_off, E / 32)?;
             let args = super::abi::MoeQ8Args { moe: *moe, q8_off };
             return self.go(KernelId::MoeGuQ8, &args, (FF / 8, TOPK, 1), 128);
@@ -3389,7 +3601,7 @@ impl<'a> Step<'a> {
 
     fn expert_down(&mut self, moe: &MoeArgs) -> Result<()> {
         #[cfg(feature = "cuda")]
-        if let Some(q8) = self.ar.q8.filter(|_| self.device.q8_experts()) {
+        if let Some(q8) = self.ar.q8.filter(|_| self.device.dev().q8_experts()) {
             let q8_off = self.quantize_q8_groups(q8, moe.act_off, TOPK * FF / 32)?;
             let args = super::abi::MoeQ8Args { moe: *moe, q8_off };
             return self.go(KernelId::MoeDownQ8, &args, (E / 4, 1, 1), 128);
@@ -3421,17 +3633,17 @@ impl<'a> Step<'a> {
         let arenas = 0..count * stride as usize;
         if self.prefill.is_fast() {
             let hot =
-                self.device
+                self.device.dev()
                     .stage_expert_batch(self.model, self.weight, args, self.ar.logits)?;
             let integer = self.ms_strict_width.is_none()
-                && self.device.q4_integer_gu(self.weight, args, self.model.ff, hot)?;
+                && self.device.dev().q4_integer_gu(self.weight, args, self.model.ff, hot)?;
             if integer && self.model.uses_q3_k_experts() {
-                self.device.q4_integer_down_q3k(self.weight, args, hot)?;
+                self.device.dev().q4_integer_down_q3k(self.weight, args, hot)?;
                 return self.post_expert_rows(&args);
             }
             #[cfg(all(feature = "cuda", feature = "q4"))]
             if integer && self.ar.max_split as usize * NH * (HD + 2) >= crate::device::Q4_DOWN_WORDS {
-                self.device.q4_integer_down(self.weight, args, hot)?;
+                self.device.dev().q4_integer_down(self.weight, args, hot)?;
                 return self.post_expert_rows(&args);
             }
             if let Some(hot) = hot {
@@ -3469,7 +3681,7 @@ impl<'a> Step<'a> {
         } else {
             for arena in (0..count).rev() {
                 let route = arena * stride as usize + args.moe.sel_off as usize;
-                self.device
+                self.device.dev()
                     .stage_experts(self.model, self.weight, route, true, false)?;
             }
             self.go_in(
@@ -3523,10 +3735,10 @@ impl<'a> Step<'a> {
         let trial = false;
         // A grouped persona MoE down needs the unbundled post so its delta lands
         // on the reduced row before the post convolution reads it.
-        let wsp_active = self.device.moe_hook_active(self.weight, slot, self.generation)
-            || (trial && self.device.has_persona_moe(self.weight));
+        let wsp_active = self.device.dev().moe_hook_active(self.weight, slot, self.generation)
+            || (trial && self.device.dev().has_persona_moe(self.weight));
         #[cfg(all(feature = "rocm", feature = "iq3"))]
-        let wsp_active = if trial && self.device.implants.trial_writers_active(self.weight, slot) {
+        let wsp_active = if trial && self.device.dev().implants.trial_writers_active(self.weight, slot) {
             // A firing trial writer needs the unbundled post-MoE path so its staging
             // runs; sensor-only visits keep the established grouped post arithmetic.
             true
@@ -3541,11 +3753,11 @@ impl<'a> Step<'a> {
             && count <= 8
             && count == post_rows
             && self.prefill.is_fast()
-            && self.device.uses_native_experts(self.generation, count)
+            && self.device.dev().uses_native_experts(self.generation, count)
             && {
                 #[cfg(all(feature = "rocm", feature = "iq3"))]
                 {
-                    !self.device.prefill_graph_active()
+                    !self.device.dev().prefill_graph_active()
                 }
                 #[cfg(not(all(feature = "rocm", feature = "iq3")))]
                 {
@@ -3576,7 +3788,7 @@ impl<'a> Step<'a> {
         // A group ends in arena zero; a singleton stays on its active row.
         debug_assert!((0..count)
             .all(|i| routed.at(i).x_off == first.x_off && routed.at(i).sel_off == first.sel_off));
-        self.device.iq3_experts(
+        self.device.dev().iq3_experts(
             self.model,
             self.weight,
             slot,
@@ -3596,7 +3808,7 @@ impl<'a> Step<'a> {
         )?;
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         if trial {
-            self.device.stage_verify_sensors(
+            self.device.dev().stage_verify_sensors(
                 self.weight, slot, oldest + first.sel_off as usize, -(stride as i32), count,
             )?;
         }
@@ -3691,4 +3903,25 @@ impl<'a> Step<'a> {
 
 fn full_tau(model: &RuntimeModel, pos: usize) -> f32 {
     1.0 + model.log_alpha * (((pos + 1) as f32 / model.log_floor).max(1.0)).ln()
+}
+
+thread_local! {
+    static HOPS: std::cell::RefCell<(Vec<(f32, f32)>, Vec<f32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// `INKSPREN_TRACE_STAGGER=2`: whether crossings time their wait, scatter and guard.
+pub(crate) fn trace_stagger_hops() -> bool {
+    std::env::var_os("INKSPREN_TRACE_STAGGER").is_some_and(|v| v == "2" || v == "3")
+}
+
+pub(crate) fn note_stagger_hop(wait_ms: f32, scatter_ms: f32) {
+    HOPS.with_borrow_mut(|h| h.0.push((wait_ms, scatter_ms)));
+}
+
+pub(crate) fn note_stagger_guard(guard_ms: f32) {
+    HOPS.with_borrow_mut(|h| h.1.push(guard_ms));
+}
+
+pub(crate) fn take_stagger_hops() -> (Vec<(f32, f32)>, Vec<f32>) {
+    HOPS.with_borrow_mut(std::mem::take)
 }

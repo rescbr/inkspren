@@ -180,7 +180,7 @@ impl Pack {
             }
             // Wide scratch is shared; retire it before yielding to foreground admission.
             if wide {
-                engine.device.finish_wide_prefill(engine.arena, false)?;
+                engine.finish_wide_prefill(false)?;
             }
             result?;
             session.pos = end;

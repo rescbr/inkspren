@@ -53,7 +53,7 @@ impl Branch {
             let e = &mut s.engine;
             e.set_tokens(pos, &[id])?;
             let arena = e.device.prefill_geometry(e.arena, e.prefill_width).0;
-            let mut step = Step::new(&e.model, &mut e.device, &e.cache, arena, e.prefill);
+            let mut step = Step::new(&e.model, &mut e.device, e.split.as_mut(), &e.cache, arena, e.prefill);
             step.use_shared_history(master);
             step.decode(pos, id, emit, emit, generation)?;
             s.pos += 1;

@@ -45,9 +45,9 @@ impl Step<'_> {
         if visit.layer == LOOP_END {
             self.loopcd_apply(KernelId::LoopcdHidden, rows, blocks, cur)?;
             if self.is_decode_or_verify() {
-                if let Some((dir_ptr, end_msg_id, text_id)) = self.device.l17_coda_dispatch_info() {
+                if let Some((dir_ptr, end_msg_id, text_id)) = self.device.dev().l17_coda_dispatch_info() {
                     #[cfg(feature = "rocm")]
-                    let [meta_lo, meta_hi] = self.whole_meta.unwrap_or([0, 0]);
+                    let [meta_lo, meta_hi] = self.whole_meta().unwrap_or([0, 0]);
                     #[cfg(not(feature = "rocm"))]
                     let [meta_lo, meta_hi] = [0u32, 0u32];
                     let [prop_lo, prop_hi] = self.verify_proposals_words();
@@ -111,15 +111,10 @@ impl Step<'_> {
             offsets: [Arena::vec(*mid), Arena::vec(cur)],
             reference,
             stride,
-            alpha: self.device.loopcd_alpha(),
+            alpha: self.device.dev().loopcd_alpha(),
         };
-        self.go_in(
-            kernel,
-            &args,
-            (E.div_ceil(256), 2, rows),
-            256,
-            self.ar.rows(0..rows),
-            0,
-        )
+        // Wide rows start at the chunk's row offset; a single row is always arena row 0.
+        let arenas = if rows == 1 { self.ar.rows(0..1) } else { self.act_rows(rows).0 };
+        self.go_in(kernel, &args, (E.div_ceil(256), 2, rows), 256, arenas, 0)
     }
 }

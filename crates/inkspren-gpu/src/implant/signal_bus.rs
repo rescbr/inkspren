@@ -2,7 +2,7 @@
 //! enabling zero-host-sync cross-hook communication between implant sensors and
 //! actuators.
 
-use crate::driver::{Buffer, Stream};
+use crate::driver::{Buffer, DevicePtr, Stream};
 use crate::Result;
 use smol_str::SmolStr;
 use std::collections::BTreeMap;
@@ -213,6 +213,16 @@ impl SignalBus {
     #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
     pub(super) fn has_state(&self) -> bool {
         !(self.signal_slots.is_empty() && self.sensor_slots.is_empty() && self.actuator_slots.is_empty())
+    }
+
+    /// Device address of the `MAX_SLOTS` signal values when the plan installed any signal.
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    pub(super) fn values_address(&self, stream: &Arc<Stream>) -> Option<u64> {
+        if !self.has_state() {
+            return None;
+        }
+        let (pointer, _guard) = self.values.device_ptr(stream);
+        Some(crate::driver::address(pointer) as u64)
     }
 
     #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]

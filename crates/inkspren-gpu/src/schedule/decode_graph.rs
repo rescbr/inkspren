@@ -11,6 +11,8 @@ pub(crate) struct DecodeGraph {
     graph: RawGraph,
     exec: RawGraphExec,
     stream: Arc<Stream>,
+    /// Kernel nodes of the captured graph.
+    nodes: usize,
     pub(crate) route: (usize, MoeArgs),
     pub(crate) next_vec: usize,
 }
@@ -27,7 +29,7 @@ pub(crate) struct GraphBuilder {
 impl GraphBuilder {
     pub(crate) fn new(stream: &Arc<Stream>) -> Result<Self> {
         stream.context().bind_to_thread()?;
-        Ok(Self::from_graph(stream, driver::new_graph()?))
+        Ok(Self::from_graph(stream, driver::new_graph(stream)?))
     }
 
     #[cfg(all(feature = "rocm", feature = "iq3"))]
@@ -44,16 +46,18 @@ impl GraphBuilder {
         }
         let mut builder = Self::from_graph(stream, graph);
         recorded?;
-        builder.nodes = driver::graph_nodes(graph)?;
+        builder.nodes = driver::graph_nodes(stream, graph)?;
         Ok(builder)
     }
 
+    /// Instantiates a graph that a caller-ended stream capture produced on `stream`.
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(crate) fn finish_captured(stream: &Arc<Stream>, graph: RawGraph) -> Result<DecodeGraph> {
         if graph.is_null() {
             return Err(crate::ScheduleError::HipGraphCaptureEmpty.into());
         }
-        Self::from_graph(stream, graph).finish((0, MoeArgs::default()), 0)
+        let nodes = driver::graph_nodes(stream, graph)?;
+        Self::from_graph(stream, graph).finish((0, MoeArgs::default()), 0, nodes)
     }
 
     fn from_graph(stream: &Arc<Stream>, graph: RawGraph) -> Self {
@@ -62,6 +66,7 @@ impl GraphBuilder {
                 graph,
                 exec: ptr::null_mut(),
                 stream: stream.clone(),
+                nodes: 0,
                 route: (0, MoeArgs::default()),
                 next_vec: 0,
             },
@@ -96,6 +101,7 @@ impl GraphBuilder {
         // Both drivers copy argument values when the node is added.
         self.tail = Some(unsafe {
             driver::add_graph_node(
+                &self.inner.stream,
                 self.inner.graph,
                 self.tail.as_slice(),
                 function,
@@ -115,15 +121,34 @@ impl GraphBuilder {
         mut self,
         route: (usize, MoeArgs),
         next_vec: usize,
+        nodes: usize,
     ) -> Result<DecodeGraph> {
         self.inner.route = route;
         self.inner.next_vec = next_vec;
-        self.inner.exec = driver::guard_cleanup(unsafe { driver::instantiate_graph(self.inner.graph) })?;
+        self.inner.nodes = nodes;
+        self.inner.exec = driver::guard_cleanup(unsafe {
+            driver::instantiate_graph(&self.inner.stream, self.inner.graph)
+        })?;
         Ok(self.inner)
     }
 }
 
 impl DecodeGraph {
+    /// Kernel nodes of the captured graph (one step, or one segment of a split forward).
+    pub(crate) fn node_count(&self) -> usize {
+        self.nodes
+    }
+
+    /// Shard of the stream this graph launches on (pipeline split diagnostics).
+    pub(crate) fn shard(&self) -> usize {
+        self.stream.context().ordinal() & 1
+    }
+
+    /// Drains this graph's stream (diagnostics).
+    pub(crate) fn finish(&self) {
+        let _ = self.stream.synchronize();
+    }
+
     /// The caller keeps the thread bound to the device for the whole step.
     pub(crate) fn launch(&self) -> Result<()> {
         unsafe { driver::launch_graph(self.exec, &self.stream)? };
@@ -139,10 +164,10 @@ impl Drop for DecodeGraph {
             return;
         }
         if !self.exec.is_null() {
-            ctx.record_err(driver::guard_cleanup(unsafe { driver::destroy_graph_exec(self.exec) }));
+            ctx.record_err(driver::guard_cleanup(unsafe { driver::destroy_graph_exec(ctx, self.exec) }));
         }
         if !self.graph.is_null() {
-            ctx.record_err(driver::guard_cleanup(unsafe { driver::destroy_graph(self.graph) }));
+            ctx.record_err(driver::guard_cleanup(unsafe { driver::destroy_graph(ctx, self.graph) }));
         }
     }
 }

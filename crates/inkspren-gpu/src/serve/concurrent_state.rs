@@ -51,6 +51,8 @@ impl Live {
         device + host
     }
 
+    /// `(shard 0, host)` device bytes; a split request holds the same again on shard 1
+    /// (`all_device_bytes`).
     pub(crate) fn bytes(&self) -> (usize, usize) {
         let (device, host) = self.pager.as_ref().map_or((0, 0), |pager| {
             (
@@ -59,6 +61,13 @@ impl Live {
             )
         });
         (self.buffers.bytes() + device + self.draft_bytes(), host)
+    }
+
+    /// Sum of `bytes` over every shard of a pipeline split.
+    pub(crate) fn all_device_bytes(&self) -> usize {
+        let (device, _) = self.bytes();
+        device + self.buffers.all_bytes() - self.buffers.bytes()
+            + if self.buffers.replica.is_some() { self.draft_bytes() } else { 0 }
     }
 }
 
@@ -101,7 +110,7 @@ impl Engine {
     pub(crate) fn new_live(&self, extent: usize) -> Result<Live> {
         let draft_charge = self.draft_charge();
         let cache = self.live_geometry(extent);
-        let mut buffers = self.device.new_sequence(cache.allocation(), extent + 1)?;
+        let mut buffers = self.new_sequence(cache.allocation(), extent + 1)?;
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         {
             buffers.whole.enabled = self.device.whole_decode.enabled;
@@ -148,7 +157,7 @@ impl Engine {
     }
 
     fn swap_live(&mut self, live: &mut Live) {
-        self.device.swap_sequence(&mut live.buffers);
+        self.swap_sequence(&mut live.buffers);
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         std::mem::swap(&mut self.draft, &mut live.draft);
         std::mem::swap(&mut self.pager, &mut live.pager);

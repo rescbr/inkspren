@@ -138,7 +138,9 @@ impl Drafter {
             .as_ref()
             .map(|path| CString::new(path.as_os_str().as_bytes()))
             .transpose()?;
-        let stream = Arc::clone(&e.device.stream);
+        // The producer shares the stream of the shard holding the head (shard 1 of a split).
+        let tail = e.tail_ref();
+        let stream = Arc::clone(&tail.stream);
         driver::bind_stream_device(&stream)?;
         let config = Config {
             kind: match paths.kind {
@@ -152,7 +154,7 @@ impl Drafter {
                 .map_or(ptr::null(), |path| path.as_ptr()),
             stream: driver::raw_stream_ptr(&stream),
             embedding: g.bytes(emb).as_ptr(),
-            head: e.device.resident_draft_head(e.model.output)?,
+            head: tail.resident_draft_head(e.model.output)?,
             head_ty: head.ty,
             norm: g.bytes(norm).as_ptr().cast(),
         };
@@ -225,6 +227,7 @@ impl Drafter {
     }
 
     /// Commits a contiguous prefix of the current device tap lease, starting at row zero.
+    /// `stream` is this producer's own (the head shard's) stream.
     pub(crate) fn commit(
         &mut self,
         stream: &Stream,

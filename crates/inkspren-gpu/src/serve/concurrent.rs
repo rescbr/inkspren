@@ -387,68 +387,27 @@ impl Active {
                 let begin_solo = solo && !self.solo_decode_started;
                 self.solo_decode_started = solo;
                 self.width = 1;
-                let mut trace_buf = Vec::new();
-                let req_id = completion.request_id();
-                let log_section = &mut self.log_section;
+                let mut sink = Sink {
+                    token_digest: &mut self.token_digest,
+                    log_section: &mut self.log_section,
+                    req_id: completion.request_id(),
+                    output,
+                    decoder,
+                    protocol,
+                    tk,
+                    log_tokens,
+                    trace_buf: Vec::new(),
+                };
                 let outcome = engine.with_live(&mut self.live, tk.eos, |session| {
                     quantum::decode(
                         session,
                         *max_tokens,
                         begin_solo,
                         &mut self.sampler,
-                        |token| {
-                            self.token_digest =
-                                (self.token_digest ^ u64::from(token)).wrapping_mul(0x100000001b3);
-                            if output.cancelled() {
-                                return Err(Failure::Cancelled);
-                            }
-                            if log_tokens {
-                                use std::io::Write as _;
-                                if token == protocol.thinking {
-                                    *log_section = 1;
-                                    let _ = write!(trace_buf, "\n[serve req={req_id} thinking] ");
-                                } else if token == protocol.text {
-                                    *log_section = 2;
-                                    let _ = write!(trace_buf, "\n[serve req={req_id} output] ");
-                                } else if token == protocol.invoke || token == protocol.xml {
-                                    *log_section = 3;
-                                    let _ = write!(trace_buf, "\n[serve req={req_id} tool] ");
-                                } else if token == tk.eos || token == protocol.end_message {
-                                    if *log_section != 0 {
-                                        trace_buf.push(b'\n');
-                                        *log_section = 0;
-                                    }
-                                } else if !tk.is_special(token) {
-                                    trace_buf.extend_from_slice(tk.decode_bytes(token));
-                                }
-                            }
-                            if token == tk.eos {
-                                return Ok(());
-                            }
-                            decoder
-                                .push(
-                                    protocol,
-                                    token,
-                                    tk.is_special(token),
-                                    || tk.decode_bytes(token),
-                                    |kind, text| match kind {
-                                        tool_codec::EmitKind::Text => output.delta(text),
-                                        tool_codec::EmitKind::Thinking => {
-                                            output.thinking_delta(text)
-                                        }
-                                    },
-                                )?
-                                .then_some(())
-                                .ok_or(Failure::Cancelled)
-                        },
+                        |token| sink.token(token),
                     )
                 });
-                if !trace_buf.is_empty() {
-                    use std::io::Write as _;
-                    let mut err = std::io::stderr().lock();
-                    let _ = err.write_all(&trace_buf);
-                    let _ = err.flush();
-                }
+                sink.flush_log();
                 return outcome;
             }
         }
@@ -530,6 +489,86 @@ impl Active {
     }
 }
 
+/// Decode-phase token sink of one request: FNV digest, cancel check, the live token log
+/// and SSE emission; `Err` ends the turn.
+struct Sink<'a> {
+    token_digest: &'a mut u64,
+    log_section: &'a mut u8,
+    req_id: &'a str,
+    output: &'a mut Output,
+    decoder: &'a mut tool_codec::Decoder<'static>,
+    protocol: &'a Protocol,
+    tk: &'a Tokenizer,
+    log_tokens: bool,
+    trace_buf: Vec<u8>,
+}
+
+impl Sink<'_> {
+    fn token(&mut self, token: u32) -> std::result::Result<(), Failure> {
+        *self.token_digest = (*self.token_digest ^ u64::from(token)).wrapping_mul(0x100000001b3);
+        if self.output.cancelled() {
+            return Err(Failure::Cancelled);
+        }
+        if self.log_tokens {
+            use std::io::Write as _;
+            let section = &mut *self.log_section;
+            if token == self.protocol.thinking {
+                *section = 1;
+                let _ = write!(self.trace_buf, "\n[serve req={} thinking] ", self.req_id);
+            } else if token == self.protocol.text {
+                *section = 2;
+                let _ = write!(self.trace_buf, "\n[serve req={} output] ", self.req_id);
+            } else if token == self.protocol.invoke || token == self.protocol.xml {
+                *section = 3;
+                let _ = write!(self.trace_buf, "\n[serve req={} tool] ", self.req_id);
+            } else if token == self.tk.eos || token == self.protocol.end_message {
+                if *section != 0 {
+                    self.trace_buf.push(b'\n');
+                    *section = 0;
+                }
+            } else if !self.tk.is_special(token) {
+                self.trace_buf.extend_from_slice(self.tk.decode_bytes(token));
+            }
+        }
+        if token == self.tk.eos {
+            return Ok(());
+        }
+        self.decoder
+            .push(
+                self.protocol,
+                token,
+                self.tk.is_special(token),
+                || self.tk.decode_bytes(token),
+                |kind, text| match kind {
+                    tool_codec::EmitKind::Text => self.output.delta(text),
+                    tool_codec::EmitKind::Thinking => self.output.thinking_delta(text),
+                },
+            )?
+            .then_some(())
+            .ok_or(Failure::Cancelled)
+    }
+
+    /// Writes the live token log collected so far to stderr.
+    fn flush_log(&mut self) {
+        if !self.trace_buf.is_empty() {
+            use std::io::Write as _;
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(&self.trace_buf);
+            let _ = err.flush();
+            self.trace_buf.clear();
+        }
+    }
+}
+
+/// One request of a staggered decode round: the member popped from the queue and what its
+/// launch left to do.
+struct Staggered {
+    request: Active,
+    launch: Option<std::result::Result<crate::StaggerLaunch, Failure>>,
+    /// Index of the member's graph in the round's replay list, after its launch.
+    replayed: Option<usize>,
+}
+
 struct Scheduler<'a> {
     engine: &'a mut Engine,
     opts: &'a Opts,
@@ -554,10 +593,236 @@ struct Scheduler<'a> {
     progress_interval: Option<Duration>,
     /// Stream decoded thinking + output tokens live to stderr (`--serve-log-tokens` / `INKSPREN__SERVE_LOG_TOKENS`).
     log_tokens: bool,
+    /// Decode steps interleaved on the two shard streams (`Engine::staggered_decode`; 0 off).
+    stagger: usize,
+    /// `INKSPREN_TRACE_STAGGER=1`: rounds, tokens and per-shard busy ms so far.
+    stagger_stats: (u64, u64, [f64; 2]),
     vision: vision::Vision,
 }
 
 impl Scheduler<'_> {
+    /// Drains both shards, then finishes a request that left the queue (`terminal` is its
+    /// last quantum's result) and queues its tool-prefix plan.
+    fn retire(&mut self, request: Active, terminal: std::result::Result<(), Failure>) -> Result<()> {
+        // No live owner can retire while queued kernels still name its allocations.
+        if self.engine.device.has_wide_prefill() {
+            self.engine.finish_wide_prefill(false)?;
+        }
+        // Both shards must be idle before the owner's buffers (on either) go away.
+        self.engine.sync_all()?;
+        if request.solo_decode_started {
+            self.engine
+                .device
+                .finish_hot_turn(terminal.is_ok() && request.live.pending == Some(self.tk.eos));
+        }
+        if matches!(&terminal, Err(Failure::Internal(_))) {
+            // Native expert failure status belongs to the one shared scratch owner.
+            self.engine.reset()?;
+        }
+        self.budget.release(request.waiting.charge);
+        let pack = request.finish(
+            self.protocol,
+            &mut self.cache,
+            self.origin.elapsed(),
+            self.budget.active,
+            self.budget.bytes,
+            terminal,
+        );
+        if let Some(plan) = pack {
+            let patch_key = self.engine.device.patch_cache_key();
+            if self.packs.len() < 2
+                && !self.packs.iter().any(|other| other.tokens == plan.tokens)
+                && !prefix::has_tool_cut(&self.cache, &plan.tokens, plan.start, patch_key)
+            {
+                eprintln!("[tool-prefix] event=queued kind=exact rows={}", plan.tokens.len());
+                self.packs.push_back(plan);
+            }
+        }
+        Ok(())
+    }
+
+    /// One staggered round when the front requests are decoding and may interleave: up to
+    /// `stagger` of them launch one scalar token, the forwards run segment by segment on
+    /// both shard streams, then each reads its token back. `false` when nothing qualified
+    /// and the caller runs the front request's ordinary quantum instead.
+    fn stagger_round(&mut self) -> std::result::Result<bool, Failure> {
+        let stagger = self.stagger;
+        if stagger < 2 || self.requests.len() < 2 {
+            return Ok(false);
+        }
+        let now = Instant::now();
+        // Consecutive decoding, unblocked, eligible requests from the front of the queue.
+        let (engine, requests) = (&self.engine, &mut self.requests);
+        let mut count = 0;
+        for request in requests.iter_mut().take(stagger) {
+            let eligible = matches!(request.phase, Phase::Decode)
+                && matches!(request.waiting.output.ready(now), OutputReady::Ready)
+                && engine.stagger_eligible(request.sampler.greedy());
+            if !eligible {
+                break;
+            }
+            count += 1;
+        }
+        if count < 2 {
+            return Ok(false);
+        }
+        let started = Instant::now();
+        self.engine.set_serve_graphs(self.budget.active == 1).map_err(quantum::internal)?;
+        // A prefill resets the crossing staging slots to one: back to one per step in flight.
+        self.engine.arm_staggered_decode(stagger).map_err(quantum::internal)?;
+        let mut members: Vec<Staggered> = (0..count)
+            .map(|_| Staggered {
+                request: self.requests.pop_front().unwrap(),
+                launch: Some(Ok(crate::StaggerLaunch::Stopped)),
+                replayed: None,
+            })
+            .collect();
+        // Every member grows and enqueues first, alone with the engine: no graph of a step
+        // in flight is retired under another's growth.
+        let queued: usize = self.requests.iter().map(|other| other.live.bytes().0).sum();
+        let live: usize = members.iter().map(|member| member.request.live.bytes().0).sum();
+        for member in &mut members {
+            let request = &mut member.request;
+            let fixed = request.live.draft_bytes() + request.waiting.image_bytes();
+            if let Err(error) = self.grow_charge(request) {
+                member.launch = Some(Err(error));
+                continue;
+            }
+            self.engine.set_live_capacity(
+                self.device_cap.map(|cap| (cap, queued + live - request.live.bytes().0 + request.live.draft_bytes())),
+                self.budget.limit_with_others(request.waiting.charge).map(|limit| (limit, fixed)),
+            );
+            let Waiting { output, decoder, completion, max_tokens, .. } = &mut request.waiting;
+            let mut sink = Sink {
+                token_digest: &mut request.token_digest,
+                log_section: &mut request.log_section,
+                req_id: completion.request_id(),
+                output,
+                decoder,
+                protocol: self.protocol,
+                tk: self.tk,
+                log_tokens: self.log_tokens,
+                trace_buf: Vec::new(),
+            };
+            let phase = Instant::now();
+            let launched = self.engine.with_live(&mut request.live, self.tk.eos, |session| {
+                session.stagger_launch(*max_tokens, &mut request.sampler, |token| sink.token(token).is_ok())
+            });
+            request.live.stats.gen_time += phase.elapsed();
+            sink.flush_log();
+            self.engine.set_live_capacity(None, None);
+            member.launch = Some(launched.map_err(quantum::internal));
+        }
+        let launched = Instant::now();
+        // Segment by segment: member 0's, member 1's, ... on each shard's stream.
+        let mut graphs: Vec<crate::StaggerMember> = Vec::with_capacity(members.len());
+        for member in &mut members {
+            if let Some(Ok(crate::StaggerLaunch::Graph(graph))) = &mut member.launch {
+                graphs.push(*std::mem::replace(graph, Box::new(crate::StaggerMember::empty())));
+                member.replayed = Some(graphs.len() - 1);
+            }
+        }
+        let mut marks = self.engine.trace_stagger().then(Vec::new);
+        let _ = &launched;
+        // A failed replay fails every member; each report carries the diagnostic.
+        let replay = self.engine.stagger_replay(&mut graphs, marks.as_mut()).map_err(quantum::internal).err();
+        let replayed = Instant::now();
+        // Readbacks in launch order: a later member's lands only after the earlier one was read.
+        let mut results: Vec<std::result::Result<bool, Failure>> = Vec::with_capacity(members.len());
+        let mut spare = crate::StaggerMember::empty();
+        for member in &mut members {
+            let request = &mut member.request;
+            let Waiting { output, decoder, completion, .. } = &mut request.waiting;
+            let mut sink = Sink {
+                token_digest: &mut request.token_digest,
+                log_section: &mut request.log_section,
+                req_id: completion.request_id(),
+                output,
+                decoder,
+                protocol: self.protocol,
+                tk: self.tk,
+                log_tokens: self.log_tokens,
+                trace_buf: Vec::new(),
+            };
+            let phase = Instant::now();
+            // The replayed graph goes back into this request's list with its readback.
+            let mut graph = std::mem::replace(
+                member.replayed.map_or(&mut spare, |index| &mut graphs[index]),
+                crate::StaggerMember::empty(),
+            );
+            let collected = match (member.launch.take().expect("every member launched"), replay.as_ref()) {
+                (Err(error), _) => Err(error),
+                (_, Some(error)) => Err(Failure::Internal(format!("staggered replay: {error:?}"))),
+                (Ok(crate::StaggerLaunch::Stopped), _) => Ok(true),
+                (Ok(_), _) => self
+                    .engine
+                    .with_live(&mut request.live, self.tk.eos, |session| {
+                        session.stagger_collect(&mut graph, &mut request.sampler).map(|_| false)
+                    })
+                    .map_err(quantum::internal),
+            };
+            request.live.stats.gen_time += phase.elapsed();
+            sink.flush_log();
+            // As the common advance: EOS ends the turn and is emitted once, here.
+            let collected = collected.and_then(|done| {
+                if done && request.live.pending == Some(self.tk.eos) {
+                    sink.token(self.tk.eos)?;
+                }
+                Ok(done)
+            });
+            request.width = 1;
+            results.push(collected);
+        }
+        if self.engine.trace_stagger() {
+            eprintln!("[stagger-t] launches_us={} replay_us={} collects_us={}", (launched - started).as_micros(), (replayed - launched).as_micros(), replayed.elapsed().as_micros());
+        }
+        let tokens = results.iter().filter(|result| matches!(result, Ok(false))).count() as u64;
+        let mut busy = [0f64; 2];
+        let detail = marks.as_ref().filter(|_m| self.stagger_stats.0 == 3 && self.engine.trace_stagger()).map(|m| {
+            m.iter().map(|(a, b, shard)| (m[0].0.elapsed_ms(a).ok(), a.elapsed_ms(b).ok(), *shard)).collect::<Vec<_>>()
+        });
+        if let Some(marks) = marks.as_mut() {
+            // Both streams drained: every segment's span is final.
+            for (start, end, shard) in marks.iter() {
+                busy[*shard] += start.elapsed_ms(end).map_or(0., |ms| ms as f64);
+            }
+        }
+        self.stagger_stats = (
+            self.stagger_stats.0 + 1,
+            self.stagger_stats.1 + tokens,
+            [self.stagger_stats.2[0] + busy[0], self.stagger_stats.2[1] + busy[1]],
+        );
+        if let Some(detail) = detail {
+            let line: Vec<String> = detail.iter().map(|(a, b, shard)| format!("s{shard}@{}={}", a.map(|v| format!("{v:.2}")).unwrap_or_default(), b.map(|v| format!("{v:.2}")).unwrap_or_default())).collect();
+            // Crossings time themselves only under `INKSPREN_TRACE_STAGGER=2|3`.
+            let hops = crate::schedule::take_stagger_hops();
+            eprintln!("[stagger-d] {line:?} hops(wait_ms,scatter_ms)={:?} guards_ms={:?}", hops.0, hops.1);
+        }
+        if marks.as_ref().is_some_and(|marks| !marks.is_empty()) {
+            eprintln!(
+                "[stagger] round={} members={} tokens={tokens} enqueue_us={} busy_ms=({:.3}, {:.3}) total_rounds={} total_tokens={} total_busy_ms=({:.1}, {:.1})",
+                self.stagger_stats.0, members.len(), started.elapsed().as_micros(), busy[0], busy[1],
+                self.stagger_stats.0, self.stagger_stats.1, self.stagger_stats.2[0], self.stagger_stats.2[1]
+            );
+        }
+        // Every member leaves the round: back to the queue, or retired after both shards drain.
+        let mut failure = None;
+        for (member, result) in members.into_iter().zip(results) {
+            match result {
+                Ok(false) => self.requests.push_back(member.request),
+                finished => {
+                    if let Err(error) = self.retire(member.request, finished.map(|_| ())) {
+                        failure = Some(error);
+                    }
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(quantum::internal(error)),
+            None => Ok(true),
+        }
+    }
+
     fn admit(&mut self, worker: &mut Worker) -> Result<(bool, bool)> {
         if self.waiting.is_none() {
             match worker.try_recv() {
@@ -613,9 +878,7 @@ impl Scheduler<'_> {
                     .filter(|_| self.budget.active == 1)
                 {
                     if self.engine.device.has_wide_prefill() {
-                        self.engine
-                            .device
-                            .finish_wide_prefill(self.engine.arena, false)?;
+                        self.engine.finish_wide_prefill(false)?;
                     }
                     incumbent.solo_prefill_planned = false;
                     if std::mem::take(&mut incumbent.solo_decode_started) {
@@ -677,6 +940,12 @@ impl Scheduler<'_> {
     fn advance(&mut self) -> Result<(bool, Option<Instant>)> {
         let mut wake = None;
         for _ in 0..self.requests.len() {
+            match self.stagger_round() {
+                Ok(true) => return Ok((true, wake)),
+                Ok(false) => {}
+                // Every member of a failed round was already retired by `stagger_round`.
+                Err(_) => return Ok((true, wake)),
+            }
             let mut request = self.requests.pop_front().unwrap();
             let started = Instant::now();
             let mut terminal = Ok(());
@@ -700,16 +969,16 @@ impl Scheduler<'_> {
                     let phase = request.phase.label();
                     request.width = 0;
                     let solo = self.budget.active == 1;
-                    self.engine.device.serve_graphs_enabled(solo);
+                    self.engine.set_serve_graphs(solo)?;
                     let before = request.live.pos;
                     let other_device: usize =
                         self.requests.iter().map(|other| other.live.bytes().0).sum();
-                    self.engine
-                        .device
-                        .set_live_device_capacity(self.device_cap, other_device + request.live.draft_bytes());
-                    self.engine.device.set_live_packed_capacity(
-                        self.budget.limit_with_others(request.waiting.charge),
-                        request.live.draft_bytes() + request.waiting.image_bytes(),
+                    // Each shard holds the same request state, so one per-shard limit serves both.
+                    self.engine.set_live_capacity(
+                        self.device_cap.map(|cap| (cap, other_device + request.live.draft_bytes())),
+                        self.budget
+                            .limit_with_others(request.waiting.charge)
+                            .map(|fixed| (fixed, request.live.draft_bytes() + request.waiting.image_bytes())),
                     );
                     let mut step = self.grow_charge(&mut request).and_then(|()| {
                         request.step(
@@ -724,8 +993,7 @@ impl Scheduler<'_> {
                             &self.cartridges,
                         )
                     });
-                    self.engine.device.set_live_device_capacity(None, 0);
-                    self.engine.device.set_live_packed_capacity(None, 0);
+                    self.engine.set_live_capacity(None, None);
                     if step.is_ok() && request.live.is_sparse() {
                         let charge = request.live.total_bytes() + request.waiting.image_bytes();
                         if self.budget.resize(request.waiting.charge, charge) {
@@ -746,6 +1014,7 @@ impl Scheduler<'_> {
                     let (drafter, windows, kept, delta) = ("off", 0, 0, 0);
                     if self.trace {
                         let (device, host) = request.live.bytes();
+                        let all_device = request.live.all_device_bytes();
                         let (total_device, total_host) = self
                             .requests
                             .iter()
@@ -805,7 +1074,7 @@ impl Scheduler<'_> {
                             (self.cache.ram_bytes(), self.cache.disk_bytes());
                         let width = request.width;
                         let graphs = request.live.graph_count();
-                        eprintln!("[concurrency] event=quantum request={} active={} phase={phase} pos={} device_bytes={device} host_bytes={host} total_device_bytes={total_device} total_host_bytes={total_host} elapsed_us={} t_us={} forward={} path={path} drafter={drafter} W4_windows={windows} W4_kept={kept} W4_delta={delta} encoding={encoding} origin={page_origin} gpu_pages={gpu_pages} ram_pages={ram_pages} disk_pages={disk_pages} gpu_page_bytes={gpu_page_bytes} ram_page_bytes={ram_page_bytes} disk_page_bytes={disk_page_bytes} populated_rows={populated_rows} h2d_bytes={h2d_bytes} d2h_bytes={d2h_bytes} packed_pages={packed_pages} parked_ram_bytes={parked_ram} parked_disk_bytes={parked_disk} width={width} solo={} graphs={graphs}",
+                        eprintln!("[concurrency] event=quantum request={} active={} phase={phase} pos={} device_bytes={device} all_shards_device_bytes={all_device} host_bytes={host} total_device_bytes={total_device} total_host_bytes={total_host} elapsed_us={} t_us={} forward={} path={path} drafter={drafter} W4_windows={windows} W4_kept={kept} W4_delta={delta} encoding={encoding} origin={page_origin} gpu_pages={gpu_pages} ram_pages={ram_pages} disk_pages={disk_pages} gpu_page_bytes={gpu_page_bytes} ram_page_bytes={ram_page_bytes} disk_page_bytes={disk_page_bytes} populated_rows={populated_rows} h2d_bytes={h2d_bytes} d2h_bytes={d2h_bytes} packed_pages={packed_pages} parked_ram_bytes={parked_ram} parked_disk_bytes={parked_disk} width={width} solo={} graphs={graphs}",
                             request.request(), self.budget.active, request.live.pos, started.elapsed().as_micros(), self.origin.elapsed().as_micros(), usize::from(phase == "decode" && request.live.pos > before), usize::from(solo));
                     } else if let Some(interval) = self.progress_interval {
                         let dt = request.progress_at.elapsed();
@@ -900,41 +1169,7 @@ impl Scheduler<'_> {
                     }
                 }
             }
-            // No live owner can retire while queued kernels still name its allocations.
-            if self.engine.device.has_wide_prefill() {
-                self.engine
-                    .device
-                    .finish_wide_prefill(self.engine.arena, false)?;
-            }
-            self.engine.device.stream.synchronize()?;
-            if request.solo_decode_started {
-                self.engine
-                    .device
-                    .finish_hot_turn(terminal.is_ok() && request.live.pending == Some(self.tk.eos));
-            }
-            if matches!(&terminal, Err(Failure::Internal(_))) {
-                // Native expert failure status belongs to the one shared scratch owner.
-                self.engine.device.reset()?;
-            }
-            self.budget.release(request.waiting.charge);
-            let pack = request.finish(
-                self.protocol,
-                &mut self.cache,
-                self.origin.elapsed(),
-                self.budget.active,
-                self.budget.bytes,
-                terminal,
-            );
-            if let Some(plan) = pack {
-                let patch_key = self.engine.device.patch_cache_key();
-                if self.packs.len() < 2
-                    && !self.packs.iter().any(|other| other.tokens == plan.tokens)
-                    && !prefix::has_tool_cut(&self.cache, &plan.tokens, plan.start, patch_key)
-                {
-                    eprintln!("[tool-prefix] event=queued kind=exact rows={}", plan.tokens.len());
-                    self.packs.push_back(plan);
-                }
-            }
+            self.retire(request, terminal)?;
             return Ok((true, wake));
         }
         Ok((false, wake))
@@ -962,16 +1197,17 @@ impl Scheduler<'_> {
             }
         }
         let mut pack = self.packing.take().unwrap();
-        self.engine.device.set_live_device_capacity(self.device_cap, self.engine.draft_charge());
+        let draft = self.engine.draft_charge();
+        self.engine.set_live_capacity(self.device_cap.map(|cap| (cap, draft)), None);
         let advanced = pack.advance(self.engine, &mut self.cache, self.tk.eos, self.origin.elapsed());
-        self.engine.device.set_live_device_capacity(None, 0);
+        self.engine.set_live_capacity(None, None);
         match advanced {
             Ok(true) => self.packing = Some(pack),
             Ok(false) => {},
             Err(error) => {
                 quantum::fail_if_context_lost(&error);
-                self.engine.device.stream.synchronize()?;
-                self.engine.device.reset()?;
+                self.engine.sync_all()?;
+                self.engine.reset()?;
                 eprintln!("[tool-prefix] event=skipped kind=exact reason=preparation error={error}");
             }
         }
@@ -1020,10 +1256,18 @@ pub(super) fn run(
     let limits = QueueLimits::new(cfg.admitted_requests, cfg.output_buffer_kib * 1024)?;
     let bytes = cfg.active_kv_mib * 1024 * 1024;
     let device_cap = cfg.active_device_kv_mib.map(|mib| mib * 1024 * 1024);
-    engine.device.enter_sequence_mode()?;
-    engine.cache.release_dense(&mut engine.device)?;
-    let (_, resident, staging, embedding) = engine.device.weight_report();
-    eprintln!("[concurrency] event=start weight_owners=1 weight_bytes={resident} weight_staging_bytes={staging} embedding_bytes={embedding} max_active={} kv_budget_bytes={bytes} device_kv_cap_bytes={}", cfg.active_requests, device_cap.unwrap_or(0));
+    let idle_kv = engine.enter_sequence_mode()?;
+    let (_, shard_weights, staging, embedding) = engine.device.weight_report();
+    let split = engine.split.is_some();
+    let resident = shard_weights * (1 + split as usize);
+    eprintln!("[concurrency] event=start idle_kv_released_bytes={idle_kv} split={split} weight_owners=1 weight_bytes={resident} weight_staging_bytes={staging} embedding_bytes={embedding} max_active={} kv_budget_bytes={bytes} device_kv_cap_bytes={}", cfg.active_requests, device_cap.unwrap_or(0));
+    // Staggered decode: split only, drafter off; both shards get one embedding tile row
+    // and as many crossing staging slots as steps in flight.
+    let stagger = engine.staggered_decode();
+    if stagger > 1 {
+        engine.arm_staggered_decode(stagger)?;
+        eprintln!("[stagger] enabled members={stagger}");
+    }
     let mut scheduler = Scheduler {
         engine,
         opts,
@@ -1045,6 +1289,8 @@ pub(super) fn run(
         progress_interval: (cfg.serve_progress_secs > 0)
             .then(|| Duration::from_secs(cfg.serve_progress_secs)),
         log_tokens: cfg.serve_log_tokens,
+        stagger: stagger,
+        stagger_stats: (0, 0, [0.; 2]),
         vision: vision::Vision::with_trace(cfg.serve_trace),
     };
     Ok(inkspren_serve::run_worker_on(

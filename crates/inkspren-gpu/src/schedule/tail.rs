@@ -23,7 +23,7 @@ impl Step<'_> {
         positions: &Range<usize>,
         first_readout: Option<usize>,
     ) -> Option<usize> {
-        (self.final_dense_fast(visit, positions.end) && self.device.uses_native_iq3_prefill())
+        (self.final_dense_fast(visit, positions.end) && self.device.dev_ref().uses_native_iq3_prefill())
             .then(|| positions.end - first_post(positions, first_readout))
     }
 

@@ -73,10 +73,10 @@ pub mod bench_api {
             let mut session = fresh_session(&mut self.engine, self.tk.eos);
             session.reset()?;
             session.prepare(tokens.len())?;
-            session.engine.device.stream.synchronize().map_err(GpuError::from)?;
+            session.engine.sync_all().map_err(GpuError::from)?;
             let started = Instant::now();
             let _ = session.prefill(tokens, true)?;
-            session.engine.device.stream.synchronize().map_err(GpuError::from)?;
+            session.engine.sync_all().map_err(GpuError::from)?;
             Ok(started.elapsed())
         }
 
@@ -92,7 +92,7 @@ pub mod bench_api {
             session.reset()?;
             session.prepare(prompt.len() + max_tokens + 16)?;
             let first = session.prefill(prompt, temp <= 0.0)?;
-            session.engine.device.stream.synchronize().map_err(GpuError::from)?;
+            session.engine.sync_all().map_err(GpuError::from)?;
             let mut sampler = Sampler::new(temp, 64, 0.95, softcap, seed);
             let started = Instant::now();
             let mut count = 0usize;
@@ -100,14 +100,33 @@ pub mod bench_api {
                 count += 1;
                 true
             })?;
-            session.engine.device.stream.synchronize().map_err(GpuError::from)?;
+            session.engine.sync_all().map_err(GpuError::from)?;
             Ok((count, started.elapsed()))
         }
     }
 }
 
+/// `INK_ROCM_DEVICES=a,b` on ROCm: the pipeline split over two devices, shard order first.
+/// `None` everywhere else: one device runs the whole model.
+pub fn split_devices() -> Result<Option<[usize; 2]>> {
+    driver::split_devices()
+}
+
 pub fn available_vram_bytes() -> Option<u64> {
     driver::available_vram_bytes()
+}
+
+/// VRAM `--model auto` may plan with: the one device's free bytes, or for the pipeline split
+/// twice the smaller shard's free bytes (each shard holds half the weights plus its replica).
+pub fn auto_model_vram_bytes() -> Option<u64> {
+    let split: Option<[usize; 2]> = driver::split_devices().ok()?;
+    match split {
+        None => driver::available_vram_bytes(),
+        Some([a, b]) => match (driver::free_vram_of(a), driver::free_vram_of(b)) {
+            (Some(x), Some(y)) => Some(x.min(y) * 2),
+            _ => None,
+        },
+    }
 }
 
 #[cfg(feature = "rocm")]
@@ -143,6 +162,13 @@ use self::model::{RuntimeModel, E, NCH, N_SLOT};
 use self::prefill::PrefillPolicy;
 use self::schedule::Step;
 const MAX_SPLIT: usize = 256;
+
+/// FNV-1a hash of a logits row (f32 bits), the unit `INK_TRACE_LOGITS` prints.
+pub(crate) fn logits_hash(words: &[f32]) -> u64 {
+    words.iter().fold(0xcbf29ce484222325u64, |hash, word| {
+        (hash ^ word.to_bits() as u64).wrapping_mul(0x100000001b3)
+    })
+}
 
 /// Decode attention splits on CUDA: enough for about three CTAs per SM over the KV heads.
 #[cfg(feature = "cuda")]
@@ -218,6 +244,8 @@ struct Engine {
     draft_source: Option<draft_runtime::DraftSource>,
     model: RuntimeModel,
     device: Device,
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    split: Option<schedule::Split>,
     arena: Arena,
     cache: Geometry,
     pager: Option<cache::pager::Pager>,
@@ -406,20 +434,80 @@ impl Engine {
             arena
         };
         let cache = Geometry::new(&model, encoding);
-        let device = Device::new_with_sparse(
-            &model,
-            ordinal,
-            arena,
-            N_SLOT * NCH * 3,
-            cache.allocation(),
-            cache.encoding(),
-            cache.allocation().iter().sum::<usize>() * size_of::<u16>()
-                + Self::pager_workspace(prefill_width, encoding),
-            prefill,
-            placement,
-            sparse,
-        )?;
+        let kv_workspace_bytes = cache.allocation().iter().sum::<usize>() * size_of::<u16>()
+            + Self::pager_workspace(prefill_width, encoding);
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        let (device, split) = (
+            Device::new_with_sparse(
+                &model,
+                ordinal,
+                arena,
+                N_SLOT * NCH * 3,
+                cache.allocation(),
+                cache.encoding(),
+                kv_workspace_bytes,
+                prefill,
+                placement,
+                sparse,
+            )?,
+            Option::<schedule::Split>::None,
+        );
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        let (device, split) = match driver::split_devices()? {
+            None => (
+                Device::new_with_sparse(
+                    &model,
+                    ordinal,
+                    arena,
+                    N_SLOT * NCH * 3,
+                    cache.allocation(),
+                    cache.encoding(),
+                    kv_workspace_bytes,
+                    prefill,
+                    placement,
+                    sparse,
+                )?,
+                None,
+            ),
+            Some(ordinals) => {
+                let mut pair = driver::ShardPair::new(ordinals[0], ordinals[1])?;
+                let transport = pair.select_transport(driver::TransportRequest::from_env())?;
+                if transport != driver::PeerTransport::Dmabuf {
+                    return Err(ScheduleError::UnsupportedOption {
+                        option: "INK_ROCM_DEVICES",
+                        requirement: "the pipeline split needs the dma-buf peer transport (INK_PEER_TRANSPORT=auto or dmabuf)",
+                    }
+                    .into());
+                }
+                // One row per vector group, the decode crossing; wider prefill chunks grow it.
+                pair.warm_crossing(16 * 2304 * 4)?;
+                eprintln!("[inkspren] pipeline split over GPU {} (shard 0) and GPU {} (shard 1), crossing at layer {}", ordinals[0], ordinals[1], inkspren_core::traversal::SPLIT_LAYER);
+                let shard = |index, pair: &driver::ShardPair| {
+                    Device::load_shard(
+                        &model,
+                        arena,
+                        N_SLOT * NCH * 3,
+                        cache.allocation(),
+                        cache.encoding(),
+                        kv_workspace_bytes,
+                        prefill,
+                        sparse,
+                        index,
+                        pair,
+                    )
+                };
+                let first = shard(0, &pair)?;
+                let second = shard(1, &pair)?;
+                (
+                    first,
+                    Some(schedule::Split { device: second, pair, trace: None, cutoff: std::cell::RefCell::new(None) }),
+                )
+            }
+        };
         device.stream.synchronize()?;
+        if let Some(split) = split.as_ref() {
+            split.pair.sync()?;
+        }
         eprintln!(
             "[inkspren] {} load: {:.3} s",
             driver::BACKEND_NAME,
@@ -427,6 +515,8 @@ impl Engine {
         );
         Ok(Self {
             model,
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            split,
             #[cfg(all(feature = "rocm", feature = "iq3"))]
             draft: None,
             #[cfg(all(feature = "rocm", feature = "iq3"))]
@@ -450,6 +540,332 @@ impl Engine {
         } else {
             Guidance::Off
         }
+    }
+
+    /// Shard 1 in split mode, else the single device: the output head and sampling live there.
+    fn tail_ref(&self) -> &Device {
+        match self.split.as_ref() {
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            Some(split) => &split.device,
+            _ => &self.device,
+        }
+    }
+
+    /// Mutable twin of `tail_ref`.
+    fn tail(&mut self) -> &mut Device {
+        match self.split.as_mut() {
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            Some(split) => &mut split.device,
+            _ => &mut self.device,
+        }
+    }
+
+    /// Runs `f` on shard 0 and then on shard 1, for state both replicas hold (KV, `cs`, `toks`).
+    fn each_shard(&mut self, mut f: impl FnMut(&mut Device) -> Result<()>) -> Result<()> {
+        f(&mut self.device)?;
+        if let Some(split) = self.split.as_mut() {
+            f(&mut split.device)?;
+        }
+        Ok(())
+    }
+
+    /// Device of pipeline shard `index` (0 is the primary); `None` for a shard that does not exist.
+    fn shard_ref(&self, index: usize) -> Option<&Device> {
+        match (index, self.split.as_ref()) {
+            (0, _) => Some(&self.device),
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            (1, Some(split)) => Some(&split.device),
+            _ => None,
+        }
+    }
+
+    /// Mutable twin of `shard_ref`.
+    fn shard_mut(&mut self, index: usize) -> Option<&mut Device> {
+        match (index, self.split.as_mut()) {
+            (0, _) => Some(&mut self.device),
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            (1, Some(split)) => Some(&mut split.device),
+            _ => None,
+        }
+    }
+
+    /// Drains every shard's stream (the one device without a split).
+    pub(crate) fn sync_all(&mut self) -> Result<()> {
+        self.each_shard(|device| device.stream.synchronize().map_err(Into::into))
+    }
+
+    /// A request's sequence state: the primary's buffers and, in a pipeline split, their
+    /// shard 1 twin (`SequenceBuffers::replica`) with the same layout. Binds shard 1's
+    /// stream for the twin's allocations.
+    #[cfg(feature = "serve")]
+    pub(crate) fn new_sequence(&self, kv: [usize; 2], tokens: usize) -> Result<device::SequenceBuffers> {
+        let mut buffers = self.device.new_sequence(kv, tokens)?;
+        if let Some(split) = self.split.as_ref() {
+            let mut replica = split.device.new_sequence(kv, tokens)?;
+            split.device.sequence_replica(&mut replica);
+            buffers.replica = Some(Box::new(replica));
+        }
+        Ok(buffers)
+    }
+
+    /// Moves a live request's sequence state onto both shards (shard 0, then the replica on
+    /// shard 1); calling it again with the same buffers moves the previous owner back.
+    #[cfg(feature = "serve")]
+    pub(crate) fn swap_sequence(&mut self, buffers: &mut device::SequenceBuffers) {
+        self.device.swap_sequence(buffers);
+        if let Some((split, replica)) = self.split.as_mut().zip(buffers.replica.as_deref_mut()) {
+            split.device.swap_sequence(replica);
+        }
+    }
+
+    /// Shard 1's dense KV planes of a split, retired like shard 0's idle ones (shard 0 was
+    /// released first, so the geometry already reads `[0, 0]`); `0` when they are already gone.
+    #[cfg(feature = "serve")]
+    fn release_replica_dense(&mut self) -> Result<usize> {
+        let Some(split) = self.split.as_mut() else {
+            return Ok(0);
+        };
+        let before = split.device.swa.buffer().num_bytes() + split.device.full.buffer().num_bytes();
+        if before <= 4 * size_of::<u16>() {
+            return Ok(0);
+        }
+        if !self.cache.resize(&mut split.device, [0, 0])? {
+            return Err(ScheduleError::UnsupportedOption {
+                option: "INK_ROCM_DEVICES",
+                requirement: "shard 1 could not release its idle KV replica",
+            }
+            .into());
+        }
+        Ok(before - split.device.swa.buffer().num_bytes() - split.device.full.buffer().num_bytes())
+    }
+
+    /// `INKSPREN_STAGGERED_DECODE=N` (N in 2..=4): how many decode steps a split serve
+    /// interleaves on the two shard streams. Off unless set: experimental; known: interleaved
+    /// replay (`Engine::stagger_replay`) not yet exact.
+    #[cfg(feature = "serve")]
+    pub(crate) fn staggered_decode(&self) -> usize {
+        static ON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        if self.split.is_none() {
+            return 0;
+        }
+        (*ON.get_or_init(|| {
+            std::env::var_os("INKSPREN_STAGGERED_DECODE")
+                .and_then(|value| value.to_str().and_then(|text| text.parse::<usize>().ok()))
+                .unwrap_or(0)
+        }))
+        .min(4)
+    }
+
+    /// `INKSPREN_TRACE_STAGGER=1`: one stderr line per staggered round with each shard's
+    /// busy time.
+    #[cfg(feature = "serve")]
+    pub(crate) fn trace_stagger(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("INKSPREN_TRACE_STAGGER").is_some())
+    }
+
+    /// Arms both shards for `members` decode steps in flight: one embedding tile row and
+    /// pinned upload buffer per step, and as many crossing staging slots.
+    #[cfg(feature = "serve")]
+    pub(crate) fn arm_staggered_decode(&mut self, members: usize) -> Result<()> {
+        let row_bytes = self.model.tok_embd.row_bytes as usize;
+        self.each_shard(|device| device.set_scalar_ring(members, row_bytes))?;
+        if let Some(pair) = self.split.as_mut().map(|split| &mut split.pair) {
+            pair.set_stage_slots(members)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the live request's next scalar token can join a staggered round: a split
+    /// without a drafter whose whole-step graphs both shards may capture.
+    #[cfg(feature = "serve")]
+    pub(crate) fn stagger_eligible(&self, greedy: bool) -> bool {
+        self.split.is_some()
+            && self.draft.is_none()
+            && self.pager.is_none()
+            && self.device.loop_diag.is_none()
+            && (greedy || self.device.implants.has_verify_transaction())
+            && self.device.can_capture_whole_decode()
+            && self.tail_ref().can_capture_whole_decode()
+    }
+
+    /// Interleaves the captured forwards of `members` segment by segment on the two shard
+    /// streams (member 0's segment `i`, member 1's, ... then `i + 1`), so each shard runs
+    /// another member's half while the first waits on the other. Host enqueues only; each
+    /// graph stays in its member until `Session::stagger_collect` returns it.
+    /// Known: interleaved replay not yet exact (member-major is exact).
+    #[cfg(feature = "serve")]
+    pub(crate) fn stagger_replay(
+        &mut self,
+        members: &mut [StaggerMember],
+        mut marks: Option<&mut Vec<(crate::driver::Event, crate::driver::Event, usize)>>,
+    ) -> Result<()> {
+        let trace = self.trace_stagger();
+        let arena = self.device.prefill_geometry(self.arena, self.prefill_width).0;
+        self.device.stream.context().bind_to_thread()?;
+        let mut step = Step::new(&self.model, &mut self.device, self.split.as_mut(), &self.cache, arena, self.prefill);
+        let count = members.iter().filter_map(|member| member.graph.as_ref()).map(schedule::Step::stagger_count).max().unwrap_or(0);
+        // The gather of a member's boundary runs on the shard that just finished its
+        // segment, before the next member's scatter overwrites those arena rows there.
+        let mut staged: Vec<Option<(u64, usize)>> = vec![None; members.len()];
+        let mm = std::env::var_os("INKSPREN_DBG_MM").is_some();
+        let order: Vec<(usize, usize)> = if mm {
+            (0..members.len()).flat_map(|m| (0..count).map(move |i| (i, m))).collect()
+        } else {
+            (0..count).flat_map(|i| (0..members.len()).map(move |m| (i, m))).collect()
+        };
+        for &(index, m) in &order {
+            if std::env::var_os("INKSPREN_DBG_STEPSYNC").is_some() && m == 0 &&                 index > 0 {
+                step.stagger_sync_all()?;
+            }
+            let Some(graph) = members[m].graph.as_ref() else { continue };
+            if index >= graph.segments.len() {
+                continue;
+            }
+            let shard = graph.segments[index].shard();
+            step.stagger_signals = members[m].signals;
+            if index > 0 {
+                if let Some((base, slot)) = staged[m].take() {
+                    step.stagger_scatter(graph, index, (base, slot))?;
+                }
+            }
+            let started = trace.then(|| step.stagger_mark(shard)).transpose()?;
+            Step::stagger_segment(graph, index)?;
+            // The next boundary's gather rides the same stream, behind this segment.
+            if index + 1 < graph.segments.len() {
+                staged[m] = step.stagger_gather(graph, index + 1)?;
+            }
+            if let (Some(marks), Some(started)) = (marks.as_mut(), started) {
+                marks.push((started, step.stagger_mark(shard)?, shard));
+            }
+            // The forward ended on shard 1: its implant signal values go to shard 0
+            // before that request's next prelude reads them.
+            if index + 1 == graph.segments.len() {
+                step.stagger_mirror()?;
+                step.stagger_signals = None;
+            }
+        }
+        // The graphs stay with their members: each goes back into its own request's list
+        // when that request is live again (`Session::stagger_collect`).
+        Ok(())
+    }
+
+    /// Per-slot decode graph recording policy of both shards (the one device without a split).
+    #[cfg(feature = "serve")]
+    pub(crate) fn set_serve_graphs(&mut self, enabled: bool) -> Result<()> {
+        self.each_shard(|device| {
+            device.serve_graphs_enabled(enabled);
+            Ok(())
+        })
+    }
+
+    /// Sequence mode on both shards, then the engine-level dense KV planes of each are
+    /// released (a request brings its own, on every shard).
+    #[cfg(feature = "serve")]
+    pub(crate) fn enter_sequence_mode(&mut self) -> Result<usize> {
+        // A split decodes fastest from its stitched segment graphs: per-slot graphs launch
+        // every crossing eagerly. They travel with the request's `whole_decode` like any
+        // per-slot graph, so the split keeps them in sequence mode.
+        let keep_whole = self.split.is_some() && self.device.whole_decode.enabled;
+        self.each_shard(Device::enter_sequence_mode)?;
+        if keep_whole {
+            self.each_shard(|device| {
+                device.whole_decode.enabled = true;
+                Ok(())
+            })?;
+        }
+        let mut freed = 0;
+        if self.cache.capacities_now() != [0, 0] {
+            if let Some(split) = self.split.as_mut() {
+                freed += self.cache.release_dense(&mut split.device)?;
+            }
+            freed += self.cache.release_dense(&mut self.device)?;
+        }
+        Ok(freed)
+    }
+
+    /// Live KV growth limits for both shards: shard 0 refuses first, so shard 1's replica
+    /// growth only fails on a real shortage.
+    #[cfg(feature = "serve")]
+    pub(crate) fn set_live_capacity(
+        &mut self,
+        device: Option<(usize, usize)>,
+        packed: Option<(usize, usize)>,
+    ) {
+        if let Some((cap, others)) = device {
+            self.device.set_live_device_capacity(Some(cap), others);
+        } else {
+            self.device.set_live_device_capacity(None, 0);
+        }
+        if let Some((cap, fixed)) = packed {
+            self.device.set_live_packed_capacity(Some(cap), fixed);
+        } else {
+            self.device.set_live_packed_capacity(None, 0);
+        }
+        if let Some(split) = self.split.as_mut() {
+            split.device.live_capacity_from(&self.device);
+        }
+    }
+
+    /// Ends a planned wide prefill on both shards (shard 1 first, as `prefill_range` does).
+    #[cfg(feature = "serve")]
+    pub(crate) fn finish_wide_prefill(&mut self, keep_logits: bool) -> Result<()> {
+        if self.split.is_some() {
+            self.sync_all()?;
+            if let Some(split) = self.split.as_mut() {
+                split.device.finish_wide_prefill(self.arena, keep_logits)?;
+            }
+        }
+        self.device.finish_wide_prefill(self.arena, keep_logits)
+    }
+
+    /// Grows the dense KV on shard 0 and replays the same growth on shard 1, so both replicas
+    /// keep one layout. Dense-only: a context that would spill refuses the split.
+    fn reserve_dense(&mut self, end: usize) -> Result<bool> {
+        let before = self.cache.capacities_now();
+        let covered = self.cache.reserve_dense(
+            end,
+            self.position_limit(),
+            &mut self.device,
+            self.pager_policy.contiguous_cap,
+            Self::pager_workspace(self.prefill_width, self.cache.encoding()),
+            false,
+        )?;
+        if let Some(split) = self.split.as_mut() {
+            let now = self.cache.capacities_now();
+            // Segment graphs span both shards: a growth of either replica retires them on both.
+            if covered && now != before {
+                split.device.invalidate_decode_graphs();
+                self.device.invalidate_decode_graphs();
+            }
+            if covered && now != before && !self.cache.resize_replica(&mut split.device, before, now)? {
+                return Err(ScheduleError::UnsupportedOption {
+                    option: "INK_ROCM_DEVICES",
+                    requirement: "shard 1 could not grow its KV replica",
+                }
+                .into());
+            }
+            if !covered {
+                return Err(ScheduleError::UnsupportedOption {
+                    option: "INK_ROCM_DEVICES",
+                    requirement: "KV paging is not supported with the split yet; use a shorter --ctx",
+                }
+                .into());
+            }
+        }
+        Ok(covered)
+    }
+
+    /// `INK_TRACE_LOGITS=1`: FNV-1a hash of the logits row (f32 bits) after the forward at `pos`.
+    fn trace_logits(&mut self, pos: usize) {
+        if std::env::var_os("INK_TRACE_LOGITS").is_none() {
+            return;
+        }
+        let (arena, n_vocab) = (self.arena, self.model.n_vocab);
+        let Ok(logits) = self.tail_ref().read_logits(arena, n_vocab) else {
+            return;
+        };
+        eprintln!("[trace-logits] pos={pos} hash={:016x}", logits_hash(&logits));
     }
 
     fn pager_workspace(width: usize, encoding: cache::Encoding) -> usize {
@@ -481,14 +897,7 @@ impl Engine {
             return self.cache.reserve_swa(n, &mut self.device);
         }
         if self.pager.is_none() {
-            let _ = self.cache.reserve_dense(
-                n,
-                self.position_limit(),
-                &mut self.device,
-                self.pager_policy.contiguous_cap,
-                Self::pager_workspace(self.prefill_width, self.cache.encoding()),
-                false,
-            )?;
+            self.reserve_dense(n)?;
         }
         Ok(())
     }
@@ -513,17 +922,10 @@ impl Engine {
         if self.pager_policy.auto_sparse && self.pager_policy.contiguous_cap == Some(0) {
             attempt_dense = false;
         }
-        if attempt_dense && self.cache.reserve_dense(
-            end,
-            self.position_limit(),
-            &mut self.device,
-            self.pager_policy.contiguous_cap,
-            Self::pager_workspace(self.prefill_width, self.cache.encoding()),
-            false,
-        )? {
+        if attempt_dense && self.reserve_dense(end)? {
             return Ok(());
         }
-        if self.pager_policy.contiguous_only {
+        if self.pager_policy.contiguous_only || self.split.is_some() {
             return Err(ScheduleError::ContiguousArmCannotGrow.into());
         }
         assert!(start <= self.cache.capacities_now()[1]);
@@ -669,11 +1071,13 @@ impl Engine {
             self.device.stream.synchronize()?;
             self.pager = None;
         }
-        self.device.reset_implants()?;
-        self.device.reset()
+        self.each_shard(|device| {
+            device.reset_implants()?;
+            device.reset()
+        })
     }
 
-    fn reset(&mut self) -> Result<()> {
+    pub(crate) fn reset(&mut self) -> Result<()> {
         self.reset_target()?;
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         self.reset_drafting()?;
@@ -723,16 +1127,19 @@ impl Engine {
                     &parsed
                 }
             };
-            let head = policy_head::Head::attach_from_json(
-                &self.device.stream,
-                &self.model,
-                tk,
-                &path,
-            )?;
-            self.device.policy_head = Some(head);
+            let stream = self.tail().stream.clone();
+            let head = policy_head::Head::attach_from_json(&stream, &self.model, tk, &path)?;
+            self.tail().policy_head = Some(head);
         }
+        // Per-layer implant buffers live on the shard that runs the layer; the plan and the
+        // loop-break strength are the same on both.
+        let replica = plan.clone();
         self.device.set_patch_plan(&self.model, plan)?;
         self.device.set_loop_break_strength(loop_break);
+        if let Some(split) = self.split.as_mut() {
+            split.device.set_patch_plan(&self.model, replica)?;
+            split.device.set_loop_break_strength(loop_break);
+        }
         if let Some(cfg) = self.device.implants.think_compress_coda().cloned() {
             if cfg.scale != 0.0 {
                 let dir = inkspren_core::assets::load_think_effort_l17(cfg.dir.as_deref())
@@ -753,7 +1160,7 @@ impl Engine {
                     }
                     None => (0, 0, 0),
                 };
-                self.device
+                self.tail()
                     .enable_l17_coda(cfg.scale, &dir, think_id, end_msg_id, text_id)?;
                 if !quiet {
                     eprintln!(
@@ -769,13 +1176,14 @@ impl Engine {
     #[cfg(feature = "serve")]
     fn release_idle_kv(&mut self) -> Result<()> {
         let started = Instant::now();
-        self.device.stream.synchronize()?;
+        self.sync_all()?;
         let before = self.device.cache_headroom(0)?;
         let pager_bytes = self
             .pager
             .take()
             .map_or(0, |pager| pager.allocated_device_bytes());
-        let dense_bytes = self.cache.release_dense(&mut self.device)?;
+        let mut dense_bytes = self.cache.release_dense(&mut self.device)?;
+        dense_bytes += self.release_replica_dense()?;
         // Dense resize can retire asynchronous allocations; measure only after
         // the stream has processed the frees. A pool may still reserve memory.
         self.device.stream.synchronize()?;
@@ -804,22 +1212,36 @@ impl Engine {
         // The sampled decode path feeds exactly one id at a time.
         let [token] = tokens else {
             let signed: Vec<_> = tokens.iter().map(|&token| token as i32).collect();
-            return self
-                .device
-                .stream
-                .memcpy_htod(&signed, &mut self.device.toks.slice_mut(pos..end))
-                .map_err(Into::into);
+            self.each_shard(|device| {
+                device
+                    .stream
+                    .memcpy_htod(&signed, &mut device.toks.slice_mut(pos..end))
+                    .map_err(Into::into)
+            })?;
+            return Ok(());
         };
-        self.device
-            .stream
-            .memcpy_htod(&[*token as i32], &mut self.device.toks.slice_mut(pos..pos + 1))?;
-        Ok(())
+        self.each_shard(|device| {
+            device
+                .stream
+                .memcpy_htod(&[*token as i32], &mut device.toks.slice_mut(pos..pos + 1))
+                .map_err(Into::into)
+        })
     }
 
     fn reserve_token_tape(&mut self, occupied: usize) -> Result<()> {
         self.check_position(occupied)?;
-        self.device
-            .reserve_tokens(occupied + 1, self.position_limit() + 1)
+        let limit = self.position_limit() + 1;
+        let before = self.device.toks.len();
+        self.each_shard(|device| device.reserve_tokens(occupied + 1, limit))?;
+        // Segment graphs on both shards bake the token tape: a growth of either retires them.
+        if self.split.is_some() && self.device.toks.len() != before {
+            self.each_shard(|device| {
+                device.stream.synchronize()?;
+                device.invalidate_decode_graphs();
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -861,6 +1283,7 @@ impl Engine {
         let mut step = Step::new(
             &self.model,
             &mut self.device,
+            self.split.as_mut(),
             &self.cache,
             arena,
             self.prefill,
@@ -875,7 +1298,7 @@ impl Engine {
 
     /// Greedy choice after the forward at `pos`: one wait for the id and the expert receipt.
     fn next_token(&mut self, pos: usize) -> Result<u32> {
-        let device::Selected::Token(token) = self.device.select(device::SelectionInput::Token(pos))? else {
+        let device::Selected::Token(token) = self.tail().select(device::SelectionInput::Token(pos))? else {
             unreachable!()
         };
         Ok(token)
@@ -895,7 +1318,7 @@ impl Engine {
                 softcap: sampler.softcap,
                 temp: sampler.temp,
             };
-            let device::Selected::SampleCands(cands) = self.device.select(input)? else {
+            let device::Selected::SampleCands(cands) = self.tail().select(input)? else {
                 unreachable!()
             };
             if let Some(tok) = sampler.sample_candidates(cands) {
@@ -903,7 +1326,7 @@ impl Engine {
             }
         }
         let input = device::SelectionInput::Logits { offset, count: self.model.n_vocab };
-        let device::Selected::Logits(logits) = self.device.select(input)? else {
+        let device::Selected::Logits(logits) = self.tail().select(input)? else {
             unreachable!()
         };
         Ok(sampler.sample(logits))
@@ -923,7 +1346,7 @@ impl Engine {
                 softcap: sampler.softcap,
                 temp: sampler.temp,
             };
-            let device::Selected::SampleCands(cands) = self.device.select(input)? else {
+            let device::Selected::SampleCands(cands) = self.tail().select(input)? else {
                 unreachable!()
             };
             if let Some(outcome) = sampler.verify_draft_candidates(cands, draft_tok, draft_dist) {
@@ -931,7 +1354,7 @@ impl Engine {
             }
         }
         let input = device::SelectionInput::Logits { offset, count: self.model.n_vocab };
-        let device::Selected::Logits(logits) = self.device.select(input)? else {
+        let device::Selected::Logits(logits) = self.tail().select(input)? else {
             unreachable!()
         };
         Ok(sampler.verify_draft_logits(logits, draft_tok, draft_dist))
@@ -942,7 +1365,7 @@ impl Engine {
             offset: self.arena.logits,
             count: self.model.n_vocab,
         };
-        let device::Selected::Logits(logits) = self.device.select(input)? else {
+        let device::Selected::Logits(logits) = self.tail().select(input)? else {
             unreachable!()
         };
         Ok(sampler.sample_excluding(logits, banned))
@@ -951,7 +1374,8 @@ impl Engine {
     /// Owned logits for tests and witnesses; the sampled hot path reads the pinned row.
     #[cfg(any(test, feature = "cartridge"))]
     fn logits(&self) -> Result<Vec<f32>> {
-        self.device.read_logits(self.arena, self.model.n_vocab)
+        let (arena, n_vocab) = (self.arena, self.model.n_vocab);
+        self.tail_ref().read_logits(arena, n_vocab)
     }
 
     #[cfg(feature = "serve")]
@@ -1018,6 +1442,14 @@ impl Engine {
             }
         };
         let mut live = headroom(&self.device)?;
+        if let Some(split) = self.split.as_ref() {
+            let other = headroom(&split.device)?;
+            live = cache::Headroom {
+                hip_free: live.hip_free.min(other.hip_free),
+                pci_free: live.pci_free.min(other.pci_free),
+                reserve_bytes: live.reserve_bytes,
+            };
+        }
         let wide_cap = self
             .device
             .sparse
@@ -1051,12 +1483,16 @@ impl Engine {
             live = headroom(&self.device)?;
         }
         for width in widths(live.available()) {
-            if self
-                .device
-                .try_wide_prefill(arena(width), width, row_bytes)?
-            {
+            let arena_here = arena(width);
+            if self.device.try_wide_prefill(arena_here, width, row_bytes)? {
+                if let Some(split) = self.split.as_mut() {
+                    if !split.device.try_wide_prefill(arena_here, width, row_bytes)? {
+                        self.device.finish_wide_prefill(self.arena, false)?;
+                        return Ok(false);
+                    }
+                }
                 #[cfg(all(feature = "rocm", feature = "iq3"))]
-                if _text_only && self.pager.is_none() {
+                if _text_only && self.pager.is_none() && self.split.is_none() {
                     if let Err(error) = self.device.start_prefill_graphs(new_ids, pager_bytes, self.cache.encoding()) {
                         driver::before_cleanup(&error);
                         self.device.finish_wide_prefill(self.arena, false)?;
@@ -1213,9 +1649,24 @@ impl Engine {
         if let Err(error) = &result {
             driver::before_cleanup(&error);
         }
+        // Shard 1 may still be reading shard 0's arena through a crossing: drain both, then
+        // retire the replica before the primary's scratch goes. The head runs on shard 1, so
+        // in a split the emitted logits row is kept there, not on the primary.
+        let (arena, keep) = (self.arena, emit_last && matches!(result, Ok(true)));
+        let (replica, primary_keep) = match self.split.as_mut() {
+            None => (Ok(()), keep),
+            Some(split) => (
+                split
+                    .pair
+                    .sync()
+                    .and_then(|()| split.device.finish_wide_prefill(arena, keep)),
+                false,
+            ),
+        };
         let cleanup = self
             .device
-            .finish_wide_prefill(self.arena, emit_last && matches!(result, Ok(true)));
+            .finish_wide_prefill(arena, primary_keep)
+            .and(replica);
         let completed = result?;
         cleanup?;
         Ok(completed && !cancelled.is_some_and(|check| check()))
@@ -1272,7 +1723,7 @@ impl Engine {
             .checked_add(tokens.len())
             .ok_or(ScheduleError::PositionOverflow)?;
         #[cfg(all(feature = "rocm", feature = "iq3"))]
-        self.device.check_draft_frontier(pos)?;
+        self.tail().check_draft_frontier(pos)?;
         self.set_tokens(pos, tokens)?;
         let (arena, width) = self.device.prefill_geometry(self.arena, self.prefill_width);
         #[cfg(all(feature = "rocm", feature = "iq3"))]
@@ -1323,7 +1774,29 @@ impl Engine {
                 Ok(None) => {}
             }
         }
-        for start in (cursor..end).step_by(step_width) {
+        if let Some(split) = self.split.as_mut().filter(|_| schedule::trace_pipeline()) {
+            split.trace = Some(schedule::PipeTrace::new());
+        }
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        if indexer_tap.is_none() && !has_l5_hook && images.is_empty() {
+            match self.pipelined_prefill(
+                &tokens[cursor - pos..],
+                pos,
+                emit_last,
+                cancelled.map(|check| check as &dyn Fn() -> bool),
+                &mut readout,
+                arena,
+            ) {
+                Err(error) if error.is_cancelled() => return Ok(false),
+                Err(error) => return Err(error),
+                Ok(None) => {}
+                Ok(Some(done)) => return Ok(done && !cancelled.is_some_and(|check| check())),
+            }
+        }
+        for (index, start) in (cursor..end).step_by(step_width).enumerate() {
+            if let Some(trace) = self.split.as_mut().and_then(|split| split.trace.as_mut()) {
+                trace.set_segment(index, 0);
+            }
             if cancelled.is_some_and(|check| check()) {
                 return Ok(false);
             }
@@ -1348,7 +1821,7 @@ impl Engine {
                 #[cfg(not(all(feature = "rocm", feature = "iq3")))]
                 self.step(start, id, emit || readout.is_some(), emit)?;
                 if let Some(readout) = readout {
-                    readout.read(&self.device, arena, start)?;
+                    readout.read(self.tail_ref(), arena, start)?;
                 }
             } else {
                 self.prepare_range(start, stop)?;
@@ -1357,6 +1830,7 @@ impl Engine {
                 let mut step = Step::new(
                     &self.model,
                     &mut self.device,
+                    self.split.as_mut(),
                     &self.cache,
                     arena,
                     self.prefill,
@@ -1373,19 +1847,26 @@ impl Engine {
                     Err(error) if error.is_cancelled() => return Ok(false),
                     result => result?,
                 }
+                if let Some(trace) = self.split.as_mut().and_then(|split| split.trace.as_mut()) {
+                    trace.chunk_enqueued();
+                }
             }
             // Narrow paths with no interior fences drain each intermediate chunk.
             // The final chunk is drained by the host readback.
             if cancelled.is_some() && checkpoint.is_none() && !emit {
-                self.device.stream.synchronize()?;
+                self.sync_all()?;
             }
             #[cfg(all(feature = "rocm", feature = "iq3"))]
-            if self.device.draft_capacity().is_some() {
+            if self.tail_ref().draft_capacity().is_some() {
                 if cancelled.is_some_and(|check| check()) {
                     return Ok(false);
                 }
-                self.device.publish_draft(start, ids)?;
+                self.tail().publish_draft(start, ids)?;
             }
+        }
+        if let Some(trace) = self.split.as_mut().and_then(|split| split.trace.take()) {
+            self.sync_all()?;
+            trace.report()?;
         }
         if let Some(tap) = l5_tap {
             tap.finish_and_write()?;
@@ -1398,6 +1879,134 @@ impl Engine {
             }
         }
         Ok(true)
+    }
+
+    /// Pipelined split prefill of the remaining `tokens` at `pos` (`schedule::pipe`): sub-chunks
+    /// of the wide arena in flight on both shards. `Ok(None)` when this configuration keeps the
+    /// sequential schedule (nothing was launched); otherwise the prefill ran to the end.
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[allow(clippy::too_many_arguments)]
+    fn pipelined_prefill(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        emit_last: bool,
+        cancelled: Option<&dyn Fn() -> bool>,
+        readout: &mut Option<LogitReadout<'_>>,
+        arena: Arena,
+    ) -> Result<Option<bool>> {
+        use schedule::{MIN_PIPE_ROWS, PIPE_DEPTH, TENSOR_QUERY_TILE, pipelined_prefill};
+        let Some(split) = self.split.as_ref() else {
+            return Ok(None);
+        };
+        let (first, second) = (&self.device, &split.device);
+        if !pipelined_prefill()
+            || !self.prefill.is_fast()
+            || !self.prefill.batches_experts()
+            || self.pager.is_some()
+            || !first.has_wide_prefill()
+            || !second.has_wide_prefill()
+            || !self.model.uses_packed_iq()
+            || !first.uses_native_iq3_prefill()
+            || first.implants.has_wide_prefill_hooks()
+            || second.implants.has_wide_prefill_hooks()
+        {
+            return Ok(None);
+        }
+        let width = first.wide_width();
+        let pipe = width / PIPE_DEPTH;
+        let count = tokens.len().div_ceil(pipe);
+        let last_len = tokens.len() - (count - 1) * pipe;
+        // One sub-chunk has nothing to overlap, a tiny last one would leave the tensor path,
+        // and sub-chunks under `MIN_PIPE_ROWS` rows lose more to per-chunk fixed costs and
+        // kernel efficiency than the overlap hides (2.4K prompt: 7% slower than sequential).
+        if count < 2 || last_len < TENSOR_QUERY_TILE || pipe < MIN_PIPE_ROWS {
+            return Ok(None);
+        }
+        // Draft taps ride their chunk's crossings into one lease whose consumer reads rows from
+        // zero after each chunk: the drafter keeps the sequential schedule.
+        if self.device.draft_capacity().is_some() {
+            return Ok(None);
+        }
+        if cancelled.is_some_and(|check| check()) {
+            return Ok(Some(false));
+        }
+        let mut readout = readout.take();
+        let first_readout = readout.as_ref().map(|readout| readout.first);
+        self.prepare_range(pos, pos + tokens.len())?;
+        self.device.set_embedding_ring(PIPE_DEPTH)?;
+        if let Some(pair) = self.split.as_mut().map(|split| &mut split.pair) {
+            pair.set_stage_slots(PIPE_DEPTH)?;
+        }
+        let bounds = |index: usize| (index * pipe, if index == count - 1 { last_len } else { pipe });
+        let mut step = Step::new(
+            &self.model,
+            &mut self.device,
+            self.split.as_mut(),
+            &self.cache,
+            arena,
+            self.prefill,
+        );
+        // Two sub-chunks are in flight, on rows `0..pipe` and `pipe..2 * pipe` of the arena.
+        // `A*` are shard 0's segments (slots 0..11, 24..29, 36..41), `B*` shard 1's
+        // (12..23, 30..35, 42..53). Sub-chunk `k` starts with `A0(k), B0(k)`; the next round
+        // enqueues `A1(k), B1(k), A2(k), B2(k)` (then its head rows), and only then the newer
+        // sub-chunk's `A0(k+1), B0(k+1)`, whose rows are the ones `k` has just left on both
+        // shards. So shard 1 runs `B0(k), B1(k), B2(k), B0(k+1), ...` and `A0(k+1)` (embedding
+        // stage, prelude, first loop pass) covers `B2(k)`; `A1(k)` and `A2(k)` depend on
+        // `B0(k)` and `B1(k)` and cannot be hidden with two sub-chunks.
+        let mut live: Vec<Option<schedule::PipeChunk>> = (0..PIPE_DEPTH).map(|_| None).collect();
+        let start = |step: &mut Step<'_>, live: &mut Vec<Option<schedule::PipeChunk>>, k: usize| -> Result<()> {
+            let (offset, len) = bounds(k);
+            let rows = (k % PIPE_DEPTH) * pipe;
+            let mut chunk = step.pipe_chunk(pos + offset, len, rows, first_readout);
+            if let Some(trace) = step.trace_mut() {
+                trace.set_segment(k, 0);
+            }
+            step.pipe_embed(&mut chunk, &tokens[offset..offset + len], cancelled)?;
+            step.pipe_segment(&mut chunk, 0, cancelled)?;
+            step.pipe_segment(&mut chunk, 1, cancelled)?;
+            live[k % PIPE_DEPTH] = Some(chunk);
+            if let Some(trace) = step.trace_mut() {
+                trace.chunk_enqueued();
+            }
+            Ok(())
+        };
+        // The two segments a sub-chunk runs in this step, shard 0's then shard 1's.
+        let middle = |step: &mut Step<'_>, live: &mut Vec<Option<schedule::PipeChunk>>, segments: [usize; 2], k: usize| -> Result<()> {
+            let chunk = live[k % PIPE_DEPTH].as_mut().expect("sub-chunk in flight");
+            for &segment in &segments {
+                if let Some(trace) = step.trace_mut() {
+                    trace.set_segment(k, segment);
+                }
+                step.pipe_segment(chunk, segment, cancelled)?;
+            }
+            Ok(())
+        };
+        start(&mut step, &mut live, 0)?;
+        for round in 1..count + 1 {
+            let k = round - 1;
+            middle(&mut step, &mut live, [2, 3], k)?;
+            middle(&mut step, &mut live, [4, 5], k)?;
+            let chunk = live[k % PIPE_DEPTH].take().expect("sub-chunk in flight");
+            step.pipe_finish(chunk, emit_last && k == count - 1, readout.as_mut())?;
+            if round < count {
+                start(&mut step, &mut live, round)?;
+            }
+        }
+        // Wide chunks write no implant signal; the mirror keeps shard 0's copy current anyway.
+        step.pipe_mirror_bus()?;
+        drop(step);
+        // Both shards are drained before anything that follows the prompt reads its state.
+        self.sync_all()?;
+        if let Some(pair) = self.split.as_mut().map(|split| &mut split.pair) {
+            pair.set_stage_slots(1)?;
+        }
+        if let Some(trace) = self.split.as_mut().and_then(|split| split.trace.take()) {
+            self.sync_all()?;
+            trace.report()?;
+        }
+        Ok(Some(true))
     }
 
     #[cfg(all(feature = "rocm", feature = "iq3"))]
@@ -1418,7 +2027,7 @@ impl Engine {
         // width (beating wf_chunk = width/3 on prelude/coda). Wavefront activates via
         // INK_WAVEFRONT=1 or when sequential must split across chunks with step_width < 2048.
         let wf_env = std::env::var_os("INK_WAVEFRONT");
-        if wf_env.as_deref() == Some(std::ffi::OsStr::new("0")) {
+        if self.split.is_some() || wf_env.as_deref() == Some(std::ffi::OsStr::new("0")) {
             return Ok(None);
         }
         let force_wf = wf_env.as_deref() == Some(std::ffi::OsStr::new("1"));
@@ -1480,6 +2089,7 @@ impl Engine {
         let mut step = Step::new(
             &self.model,
             &mut self.device,
+            self.split.as_mut(),
             &self.cache,
             arena,
             self.prefill,
@@ -1518,6 +2128,31 @@ struct Session<'a> {
     pos: usize,
     pending: Option<u32>,
     stats: Stats,
+}
+
+/// A decode step handed to `Engine::stagger_replay`: its captured graph (back in the
+/// request's list once replayed) and that list's slot.
+#[cfg(feature = "serve")]
+pub(crate) struct StaggerMember {
+    graph: Option<crate::device::whole_decode::SegmentGraph>,
+    index: usize,
+    /// Implant signal values of the member's sequence, per shard.
+    signals: Option<[Option<u64>; 2]>,
+}
+
+impl StaggerMember {
+    /// A member without a graph (a placeholder while another one is handed around).
+    pub(crate) fn empty() -> Self {
+        Self { graph: None, index: 0, signals: None }
+    }
+}
+
+/// Outcome of a staggered step's launch.
+#[cfg(feature = "serve")]
+pub(crate) enum StaggerLaunch {
+    Graph(Box<StaggerMember>),
+    Eager,
+    Stopped,
 }
 
 impl Session<'_> {
@@ -1585,29 +2220,105 @@ impl Session<'_> {
         if !self.offer_token(token, remaining, on_token) {
             return Ok(true);
         }
-        let _ = self.engine.device.flush_cycle_escape()?;
+        let _ = self.engine.tail().flush_cycle_escape()?;
         self.decode_forward(first, hot_pairs, sampler)?;
         Ok(false)
+    }
+
+    /// Phase 1 of a staggered scalar token (`Engine::stagger_eligible`): offers `pending`
+    /// and enqueues its forward. The whole-step graph is taken out for
+    /// `Engine::stagger_replay`; `Eager` when its capture failed and the step already ran
+    /// (only its mirror and readback remain); `Stopped` when the turn ended before a forward.
+    #[cfg(feature = "serve")]
+    pub(crate) fn stagger_launch(
+        &mut self,
+        maximum: usize,
+        sampler: &mut Sampler,
+        mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<StaggerLaunch> {
+        let remaining = maximum.saturating_sub(self.stats.gen_tokens);
+        if remaining == 0 {
+            return Ok(StaggerLaunch::Stopped);
+        }
+        let token = self.pending.expect("prefill or previous decode selected a token");
+        if !self.offer_token(token, remaining, &mut on_token) {
+            return Ok(StaggerLaunch::Stopped);
+        }
+        let _ = self.engine.tail().flush_cycle_escape()?;
+        let greedy = sampler.greedy();
+        if !greedy {
+            self.engine.set_tokens(self.pos, &[token])?;
+        }
+        let pos = self.pos;
+        self.engine.reserve_token_tape(pos + 1)?;
+        self.engine.prepare_range(pos, pos + 1)?;
+        let arena = self.engine.device.prefill_geometry(self.engine.arena, self.engine.prefill_width).0;
+        // As `Step::decode`: launches start on shard 0 with the thread bound to it.
+        self.engine.device.stream.context().bind_to_thread()?;
+        let mut step = Step::new(
+            &self.engine.model,
+            &mut self.engine.device,
+            self.engine.split.as_mut(),
+            &self.engine.cache,
+            arena,
+            self.engine.prefill,
+        );
+        // As `Step::decode`: launches start on shard 0 with the thread bound to it.
+        step.generation = true;
+        step.carry_all = true;
+        let index = step.decode_whole_upload(pos, token, greedy)?;
+        if !step.decode_whole_capture(index, greedy)? {
+            step.mirror_signal_bus()?;
+            return Ok(StaggerLaunch::Eager);
+        }
+        let graph = step.stagger_take(index).expect("captured split graph");
+        let signals = step.stagger_signal_addresses();
+        Ok(StaggerLaunch::Graph(Box::new(StaggerMember { graph: Some(graph), index, signals })))
+    }
+
+    /// Phase 2: shard 1's implant signal values back to shard 0 (as after every forward
+    /// that ends there), then the readback of the token after the forward at `pos`.
+    #[cfg(feature = "serve")]
+    pub(crate) fn stagger_collect(&mut self, member: &mut StaggerMember, sampler: &mut Sampler) -> Result<()> {
+        if let Some(graph) = member.graph.take() {
+            self.engine.device.stream.context().bind_to_thread()?;
+            let mut step = Step::new(
+                &self.engine.model,
+                &mut self.engine.device,
+                self.engine.split.as_mut(),
+                &self.engine.cache,
+                self.engine.arena,
+                self.engine.prefill,
+            );
+            step.stagger_return(member.index, graph);
+        }
+        self.pos += 1;
+        self.pending = Some(self.choose(sampler)?);
+        Ok(())
     }
 
     fn offer_token(&mut self, token: u32, remaining: usize, on_token: &mut impl FnMut(u32) -> bool) -> bool {
         self.stats.gen_tokens += 1;
         self.pending = Some(token);
-        self.engine.device.observe_committed_token(token);
+        self.engine.tail().observe_committed_token(token);
         token != self.eos && on_token(token) && remaining > 1 && self.ctx_left() != 0
     }
 
     /// Draws the id that follows the forward at the current position from what is still
     /// live on the device: one wait either way.
     fn choose(&mut self, sampler: &mut Sampler) -> Result<u32> {
-        if let Some(banned) = self.engine.device.take_cycle_ban_token() {
-            return self.engine.sample_excluding(sampler, banned);
-        }
-        if sampler.greedy() {
-            self.engine.next_token(self.pos)
+        self.engine.trace_logits(self.pos);
+        let token = if let Some(banned) = self.engine.tail().take_cycle_ban_token() {
+            self.engine.sample_excluding(sampler, banned)?
+        } else if sampler.greedy() {
+            self.engine.next_token(self.pos)?
         } else {
-            self.engine.sample(sampler)
+            self.engine.sample(sampler)?
+        };
+        if std::env::var_os("INK_TRACE_LOGITS").is_some() {
+            eprintln!("[trace-logits] pos={} token={token}", self.pos);
         }
+        Ok(token)
     }
 
     /// Feeds the pending id through one decode forward and leaves the next id in `pending`.
@@ -1634,7 +2345,7 @@ impl Session<'_> {
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         let tapped = self.engine.device.draft_capacity().is_some();
         #[cfg(all(feature = "rocm", feature = "iq3"))]
-        self.engine.device.check_draft_frontier(self.pos)?;
+        self.engine.tail().check_draft_frontier(self.pos)?;
         if let Some(diag) = self.engine.device.loop_diag.as_mut() {
             diag.begin_step(self.pos, self.stats.gen_tokens);
         }
@@ -1674,10 +2385,13 @@ impl Session<'_> {
             }
         }
         self.pos += 1;
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        draft_runtime::step_trace::mark("scalar_fwd");
         self.pending = Some(self.choose(sampler)?);
         #[cfg(all(feature = "rocm", feature = "iq3"))]
-        if self.engine.device.draft_capacity().is_some() {
-            self.engine.device.publish_draft(self.pos - 1, &[token])?;
+        draft_runtime::step_trace::mark("scalar_pick");
+        if self.engine.tail_ref().draft_capacity().is_some() {
+            self.engine.tail().publish_draft(self.pos - 1, &[token])?;
         }
         Ok(())
     }
@@ -1701,7 +2415,7 @@ impl Session<'_> {
         if input.is_empty() {
             return Err(ScheduleError::EmptyPrompt.into());
         }
-        self.engine.device.observe_prompt_tokens(&input)?;
+        self.engine.tail().observe_prompt_tokens(&input)?;
         let end = self
             .pos
             .checked_add(input.len())
@@ -1725,7 +2439,7 @@ impl Session<'_> {
         let first = if greedy {
             Some(self.engine.next_token(end)?)
         } else {
-            self.engine.device.stream.synchronize()?;
+            self.engine.sync_all()?;
             None
         };
         if is_cancelled() {
@@ -1832,6 +2546,7 @@ impl InferenceSession for Session<'_> {
         if self.engine.pager.is_none()
             && self.engine.pager_policy.kv4.is_none()
             && self.engine.device.can_capture_whole_decode()
+            && self.engine.tail_ref().can_capture_whole_decode()
         {
             let target = self
                 .pos
@@ -2268,7 +2983,8 @@ impl Engine {
             && options.kv4.is_none()
             && self.model.uses_packed_iq()
             && !self.model.uses_mixed_iq()
-            && self.device.uses_resident_native_iq3();
+            && self.device.uses_resident_native_iq3()
+            && self.split.is_none();
     }
 }
 

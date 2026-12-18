@@ -42,7 +42,8 @@ fn graph_and_event_roundtrip() -> crate::Result<()> {
             builder.add_kernel(function, config(), &mut params)?;
         }
     }
-    let graph = builder.finish((0, MoeArgs::default()), 0)?;
+    let nodes = builder.node_count();
+    let graph = builder.finish((0, MoeArgs::default()), 0, nodes)?;
     graph.launch()?;
     graph.launch()?;
     let done = stream.record_event(None)?;

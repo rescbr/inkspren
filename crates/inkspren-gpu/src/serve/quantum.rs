@@ -39,8 +39,7 @@ pub(super) fn prefill(
     };
     if engine.wht_wide_under_pressure(session.pos).map_err(internal)? {
         engine
-            .device
-            .finish_wide_prefill(engine.arena, false)
+            .finish_wide_prefill(false)
             .map_err(internal)?;
         engine
             .try_wide_prefill(wide_end, wide_end - session.pos, images.is_empty())
@@ -68,12 +67,15 @@ pub(super) fn prefill(
     if let Err(error) = &result {
         fail_if_context_lost(&error);
     }
+    // A split decodes from whole-step segment graphs only while no wide arena is held
+    // (`can_capture_whole_decode`); the per-slot graphs they replace cross eagerly.
+    let split_done = engine.split.is_some() && engine.device.has_wide_prefill() && end >= full.len();
     if width > engine.prefill_width
         && (end >= wide_end || !matches!(result, Ok(true)) || cancelled())
+        || split_done
     {
         engine
-            .device
-            .finish_wide_prefill(engine.arena, emit && matches!(result, Ok(true)))
+            .finish_wide_prefill(emit && matches!(result, Ok(true)))
             .map_err(internal)?;
     }
     if !result.map_err(internal)? || cancelled() {

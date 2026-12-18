@@ -106,7 +106,7 @@ pub(crate) fn optional_weight(stream: &Arc<Stream>, size: usize) -> Result<Optio
     let raw = if ctx.has_async_alloc() {
         driver::malloc_async(stream, size)
     } else {
-        driver::malloc_sync(size)
+        driver::malloc_sync(ctx, size)
     };
     let Some(raw) = allocation(raw)? else {
         driver::acknowledge_oom(ctx)?;
@@ -121,7 +121,7 @@ pub(crate) fn optional_weight(stream: &Arc<Stream>, size: usize) -> Result<Optio
             if ctx.has_async_alloc() {
                 driver::free_async(stream, raw)?;
             } else {
-                driver::free_sync(raw)?;
+                driver::free_sync(ctx, raw)?;
             }
             Err(error.into())
         }

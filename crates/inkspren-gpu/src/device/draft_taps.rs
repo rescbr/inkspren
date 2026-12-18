@@ -56,6 +56,9 @@ impl Device {
                 graph.invalidate();
             }
             self.whole_decode.graphs[2..].fill_with(|| None);
+            for index in [2, 3, 6, 7] {
+                self.whole_decode.split_graphs[index] = None;
+            }
             #[cfg(all(feature = "rocm", feature = "iq3"))]
             if let Some(v) = &mut self.whole_decode.verify {
                 v.clear_graphs();
@@ -107,6 +110,20 @@ impl Device {
         let base = crate::driver::address(buf.device_ptr(&self.stream).0);
         let address = base + (row_offset * TAP_ROW_WORDS * size_of::<u16>()) as u64;
         [address as u32, (address >> 32) as u32]
+    }
+
+    /// Lease rows `0..rows`, tap `tap` only, of this device's tap buffer as a split crossing
+    /// group `(address, words per row, rows, stride)`: bf16 rows of `4 * E`, so `E / 2` words
+    /// per tap and `2 * E` per row. `None` without taps or when `rows` exceed the lease.
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    pub(crate) fn tap_group(&self, rows: u32, tap: u8, row_offset: usize) -> Option<crate::schedule::split::Group> {
+        let lease = self.draft_taps.as_ref()?;
+        let buf = self.wide.as_ref().and_then(|w| w.draft_taps.as_ref()).map_or(&lease.rows, |b| b.buffer());
+        (rows > 0 && row_offset + rows as usize <= buf.len() / TAP_ROW_WORDS).then(|| {
+            let base = crate::driver::address(buf.device_ptr(&self.stream).0)
+                + ((row_offset * TAP_ROW_WORDS + tap as usize * E) * size_of::<u16>()) as u64;
+            (base, (E / 2) as u32, rows, (2 * E) as u32)
+        })
     }
 
     pub(crate) fn publish_draft(&mut self, start: usize, ids: &[u32]) -> Result<()> {

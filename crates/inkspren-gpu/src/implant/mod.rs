@@ -235,6 +235,12 @@ impl GpuPatchStack {
         std::mem::swap(&mut self.cycle, &mut state.cycle);
     }
 
+    /// Address of the signal values on `stream`'s shard, when the plan installed any signal.
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    pub(crate) fn signal_values_address(&self, stream: &Arc<Stream>) -> Option<u64> {
+        self.bus.values_address(stream)
+    }
+
     #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
     pub(crate) fn has_signal_state(&self) -> bool {
         self.bus.has_state() || !self.writers.is_empty()
@@ -272,6 +278,14 @@ impl GpuPatchStack {
 
     pub fn has_persona(&self) -> bool {
         self.persona.is_some()
+    }
+
+    /// Whether a wide prefill chunk runs implant hooks that touch device state beyond the
+    /// chunk (sparse writers, persona projections). Attention-head actuators and decode
+    /// sensors do not: the former are skipped by their bounds guard on wide row offsets, the
+    /// latter need a generation step.
+    pub(crate) fn has_wide_prefill_hooks(&self) -> bool {
+        self.persona.is_some() || !self.writers.is_empty()
     }
 
     #[cfg(any(feature = "rocm", feature = "cuda"))]
