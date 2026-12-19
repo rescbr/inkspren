@@ -274,6 +274,13 @@ pub(crate) struct Crossing {
     in_graph: bool,
 }
 
+impl Crossing {
+    /// Whether the destination segment's graph scatters this crossing itself (solo replay).
+    pub(super) fn scatter_in_graph(&self) -> bool {
+        self.in_graph
+    }
+}
+
 /// Stream capture of a split forward: one graph per segment, each on its shard's stream.
 pub(super) struct SegmentCapture {
     pub(super) current: std::sync::Arc<crate::driver::Stream>,
@@ -628,16 +635,27 @@ impl super::Step<'_> {
         let vectors: &ArrayVec<usize, 9> = if live { &cut.live } else { &cut.vectors };
         let from = 1 - cut.to;
         let stride = self.ar.stride;
-        let arena_address = |device: &Device, vector: usize| -> u64 {
+        let mut groups = Vec::with_capacity(cut.vectors.len() + 4);
+        let mut targets = Vec::with_capacity(cut.vectors.len() + 4);
+        let at = |shard: usize, offset: usize| -> u64 {
+            let device = self.device.shard_ref(shard).unwrap();
             let (pointer, _guard) = device.active_act().device_ptr(&device.stream);
-            crate::driver::address(pointer) as u64
-                + (cut.row_base as usize + vector * E) as u64 * 4
+            crate::driver::address(pointer) as u64 + (cut.row_base as usize + offset) as u64 * 4
         };
-        let mut groups = Vec::with_capacity(cut.vectors.len() + 3);
-        let mut targets = Vec::with_capacity(cut.vectors.len() + 3);
         for vector in vectors.iter().copied() {
-            groups.push((arena_address(self.device.shard_ref(from).unwrap(), vector), E as u32, cut.rows, stride));
-            targets.push((arena_address(self.device.shard_ref(cut.to).unwrap(), vector), E as u32, cut.rows, stride));
+            groups.push((at(from, vector * E), E as u32, cut.rows, stride));
+            targets.push((at(cut.to, vector * E), E as u32, cut.rows, stride));
+        }
+        // The LoopCD-Hidden reference (written at layer 17, read at layer 18, both on shard 1)
+        // sits outside the vector bank. A staggered round shares the arena rows: another
+        // member's segments on that shard overwrite it between the two, so every crossing of
+        // a staggered replay carries it along, from whichever shard holds the member's copy.
+        if live {
+            if let Some(reference) = self.ar.loopcd_reference {
+                let (words, rows, pitch) = (2 * E as u32, cut.rows, 2 * E as u32);
+                groups.push((at(from, reference as usize), words, rows, pitch));
+                targets.push((at(cut.to, reference as usize), words, rows, pitch));
+            }
         }
         // Draft taps 0 and 1 (slots 5 and 29) are produced on shard 0; the drafter reads the
         // whole lease on shard 1.

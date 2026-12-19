@@ -54,7 +54,7 @@ pub(super) fn step_meta(pos: usize, tau: f32) -> [u32; 8] {
     [pos as u32, tau.to_bits(), keys, span, count, swa_keys, swa_span, swa_count]
 }
 
-use super::split::SegmentCapture;
+use super::split::{Crossing, SegmentCapture};
     use crate::device::whole_decode::{SegmentGraph, split_slot};
 impl Step<'_> {
     pub(super) fn can_capture_whole(&self) -> bool {
@@ -227,6 +227,25 @@ impl Step<'_> {
             );
         }
         Ok(true)
+    }
+
+    /// A graph captured for solo replay carries each crossing's scatter inside the destination
+    /// segment, reading the fixed capture staging buffer. A staggered replay scatters its
+    /// crossings eagerly from rotating slots, so that captured copy would overwrite them with
+    /// whatever the buffer last held (another request's crossing). Retires such a graph so the
+    /// next capture rebuilds it for the staggered replay; the streams are drained first because
+    /// the graph may still be replaying.
+    pub(crate) fn stagger_retire_solo(&mut self, index: usize) -> Result<()> {
+        let solo = self
+            .device
+            .shard_ref(0)
+            .is_some_and(|device| device.whole_decode.split_graphs[index].as_ref().is_some_and(|graph| graph.cuts.iter().any(Crossing::scatter_in_graph)));
+        if !solo {
+            return Ok(());
+        }
+        self.stagger_sync_all()?;
+        self.device.shard(0).unwrap().whole_decode.split_graphs[index] = None;
+        Ok(())
     }
 
     /// Takes the stitched graph of variant `index` out of shard 0's list for a caller that

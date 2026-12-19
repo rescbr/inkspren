@@ -1214,11 +1214,12 @@ impl ShardPair {
         Ok(true)
     }
 
-    /// `INKSPREN_STAGGER_PRECISE_SLOT_GUARD=1` (experimental): a staggered gather's slot guard
-    /// waits only for the scatter that freed its own slot, not for the destination's progress.
+    /// Default: a staggered gather's slot guard waits only for the scatter that freed its own
+    /// slot, not for the destination's progress. `INKSPREN_STAGGER_PRECISE_SLOT_GUARD=0`
+    /// restores the barrier (`order_gather`).
     fn precise_slot_guard() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("INKSPREN_STAGGER_PRECISE_SLOT_GUARD").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| !std::env::var_os("INKSPREN_STAGGER_PRECISE_SLOT_GUARD").is_some_and(|v| v == "0"))
     }
 
     /// Staggered decode with the precise slot guard: numbers the crossing of shard `from` and
@@ -1256,7 +1257,7 @@ impl ShardPair {
     }
 
     /// Events per source shard in `gathered`: one per step in flight.
-    const GATHER_EVENTS: usize = 4;
+    const GATHER_EVENTS: usize = crate::device::whole_decode::STAGGER_MEMBERS;
 
     /// Gather half of an eager crossing for the staggered replay: orders the source behind
     /// the scatter that frees its staging slot, then gathers `groups` into it and records
@@ -1278,7 +1279,9 @@ impl ShardPair {
         } else {
             self.order_gather(from, source, target)?
         };
-        if !barrier && self.staging_needs_guard(from) {
+        // Only a single staging slot needs the extra guard: with several, every slot's reuse is
+        // already ordered behind its own scatter (`order_slot`, or the barrier above).
+        if !barrier && self.stage_slots.get() == 1 && self.staging_needs_guard(from) {
             // Recorded on the destination, waited on here: the source's staging buffer is
             // free once the destination's last scatter from it has run.
             let event = {

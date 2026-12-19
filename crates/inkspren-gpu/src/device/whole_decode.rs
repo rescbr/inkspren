@@ -80,7 +80,7 @@ pub(crate) struct WholeDecode {
     /// its own shard's stream and stitched by the host with the crossing protocol.
     /// Graphs 4.. belong to embedding tile rows 1.. (`split_slot`): staggered decode keeps
     /// one row per step in flight (at most four).
-    pub(crate) split_graphs: [Option<SegmentGraph>; 16],
+    pub(crate) split_graphs: [Option<SegmentGraph>; 4 * STAGGER_MEMBERS],
     pub(crate) enabled: bool,
     pub(crate) builds: u64,
     pub(crate) replays: u64,
@@ -210,8 +210,12 @@ impl Device {
     }
 }
 
-/// Slot of the stitched graph of whole-step variant `index` captured on embedding tile row
-/// `stage` (0 unless steps are staggered).
+/// Most decode steps a split serve staggers (`INKSPREN_STAGGERED_DECODE`): one embedding tile
+/// row and staging slot per step in flight, and a graph per whole-step variant per row.
+pub(crate) const STAGGER_MEMBERS: usize = 8;
+
+/// Slot of the stitched graph of whole-step variant `index` (at most 4) captured on embedding
+/// tile row `stage` (0 unless steps are staggered).
 pub(crate) const fn split_slot(index: usize, stage: usize) -> usize {
     index + 4 * stage
 }

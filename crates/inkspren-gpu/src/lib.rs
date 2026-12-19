@@ -639,9 +639,9 @@ impl Engine {
         Ok(before - split.device.swa.buffer().num_bytes() - split.device.full.buffer().num_bytes())
     }
 
-    /// `INKSPREN_STAGGERED_DECODE=N` (N in 2..=4): how many decode steps a split serve
-    /// interleaves on the two shard streams. Off unless set: experimental; known: interleaved
-    /// replay (`Engine::stagger_replay`) not yet exact.
+    /// `INKSPREN_STAGGERED_DECODE=N` (N in 2..=8): how many decode steps a split serve
+    /// interleaves on the two shard streams. Off unless set; token-identical to sequential
+    /// decoding for greedy, drafter-off requests (`stagger-parity` recipe).
     #[cfg(feature = "serve")]
     pub(crate) fn staggered_decode(&self) -> usize {
         static ON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -653,7 +653,7 @@ impl Engine {
                 .and_then(|value| value.to_str().and_then(|text| text.parse::<usize>().ok()))
                 .unwrap_or(0)
         }))
-        .min(4)
+        .min(crate::device::whole_decode::STAGGER_MEMBERS)
     }
 
     /// `INKSPREN_TRACE_STAGGER`: one stderr line per staggered round with each shard's
@@ -696,7 +696,8 @@ impl Engine {
     /// streams (member 0's segment `i`, member 1's, ... then `i + 1`), so each shard runs
     /// another member's half while the first waits on the other. Host enqueues only; each
     /// graph stays in its member until `Session::stagger_collect` returns it.
-    /// Known: interleaved replay not yet exact (member-major is exact).
+    /// Exact: every crossing of the replay carries the member's live vectors, its LoopCD
+    /// reference and implant signals (`crossing_groups_live`).
     #[cfg(feature = "serve")]
     pub(crate) fn stagger_replay(
         &mut self,
@@ -2290,6 +2291,7 @@ impl Session<'_> {
         step.generation = true;
         step.carry_all = true;
         let index = step.decode_whole_upload(pos, token, greedy)?;
+        step.stagger_retire_solo(index)?;
         if !step.decode_whole_capture(index, greedy)? {
             step.mirror_signal_bus()?;
             return Ok(StaggerLaunch::Eager);
