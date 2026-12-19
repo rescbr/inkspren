@@ -75,6 +75,11 @@ fn parse_range(raw: Option<std::ffi::OsString>) -> (usize, usize) {
     }
 }
 
+/// First round of the detailed window (`INKSPREN_TRACE_STAGGER_ROUNDS`).
+pub(crate) fn first_traced_round() -> u64 {
+    parse_range(std::env::var_os("INKSPREN_TRACE_STAGGER_ROUNDS")).0 as u64
+}
+
 /// 0 = off. Read once per process.
 pub(crate) fn level() -> u8 {
     std::env::var_os("INKSPREN_TRACE_STAGGER")
@@ -103,6 +108,7 @@ pub(crate) fn begin(round: u64, members: usize, started: Instant) {
     if !on() {
         return;
     }
+    flush();
     let (first, last) = parse_range(std::env::var_os("INKSPREN_TRACE_STAGGER_ROUNDS"));
     // Host time between the previous round's last collect and this round's start.
     let since_first = FIRST_START.with(|first| {
@@ -247,14 +253,36 @@ impl Trace {
     }
 }
 
-/// Prints the round and disarms it. Returns each shard's GPU-busy µs (segments at level 1;
-/// plus gathers and scatters with the timeline).
+thread_local! {
+    static PENDING: std::cell::RefCell<Option<(Trace, u64, u64)>> = const { std::cell::RefCell::new(None) };
+    static READY: std::cell::RefCell<Option<(Trace, u64, u64)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Ends the round's trace and returns its per-shard busy µs (zero when the report is
+/// deferred). Reading the marks' timestamps blocks until they ran, which a round that
+/// streams into the next one cannot afford: the report is printed by the next `begin`.
 pub(crate) fn report(round: u64, tokens: u64) -> [f64; 2] {
     let Some(mut trace) = CURRENT.with_borrow_mut(std::mem::take) else {
         return [0.0; 2];
     };
     trace.hosts.push(("round", trace.since()));
     LAST_END.with(|last| last.set(Some(trace.started + std::time::Duration::from_micros(trace.since() as u64))));
+    PENDING.with_borrow_mut(|pending| *pending = Some((trace, round, tokens)));
+    [0.0; 2]
+}
+
+/// Prints the report of the round whose trace ended last.
+fn flush() {
+    // One round later still: the round right after the traced one must not wait either.
+    if let Some((trace, round, tokens)) = READY.with_borrow_mut(std::mem::take) {
+        emit(round, tokens, trace);
+    }
+    if let Some(done) = PENDING.with_borrow_mut(std::mem::take) {
+        READY.with_borrow_mut(|ready| *ready = Some(done));
+    }
+}
+
+fn emit(round: u64, tokens: u64, trace: Trace) -> [f64; 2] {
     let phases = |labels: &[&str]| -> String {
         trace.hosts.iter().filter(|(label, _)| labels.contains(label)).map(|(_, us)| format!("{us:.0}")).collect::<Vec<_>>().join("/")
     };

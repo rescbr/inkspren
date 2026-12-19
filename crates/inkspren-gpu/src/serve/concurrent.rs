@@ -572,6 +572,8 @@ struct Staggered {
     launch: Option<std::result::Result<crate::StaggerLaunch, Failure>>,
     /// Index of the member's graph in the round's replay list, after its launch.
     replayed: Option<usize>,
+    /// The member's next step, launched with its first blocks queued (`stagger_round`).
+    next: Option<Box<crate::StaggerMember>>,
 }
 
 struct Scheduler<'a> {
@@ -602,6 +604,9 @@ struct Scheduler<'a> {
     stagger: usize,
     /// `INKSPREN_TRACE_STAGGER=1`: rounds, tokens and per-shard busy ms so far.
     stagger_stats: (u64, u64, [f64; 2]),
+    /// Requests whose next step is partly queued on the shard streams, with that step:
+    /// the continuation of a round that streamed into the next one.
+    inflight: Vec<(String, Box<crate::StaggerMember>)>,
     vision: vision::Vision,
 }
 
@@ -652,44 +657,76 @@ impl Scheduler<'_> {
     /// and the caller runs the front request's ordinary quantum instead.
     fn stagger_round(&mut self) -> std::result::Result<bool, Failure> {
         let stagger = self.stagger;
-        if stagger < 2 || self.requests.len() < 2 {
+        if stagger < 2 {
+            return Ok(false);
+        }
+        // Steps left partly queued by the previous round go first, whatever else waits: no
+        // other work may run between their first blocks and the rest.
+        let continuing = self.inflight.len();
+        if continuing == 0 && self.requests.len() < 2 {
             return Ok(false);
         }
         let now = Instant::now();
-        // Consecutive decoding, unblocked, eligible requests from the front of the queue.
-        let (engine, requests) = (&self.engine, &mut self.requests);
-        let mut count = 0;
-        for request in requests.iter_mut().take(stagger) {
-            let eligible = matches!(request.phase, Phase::Decode)
-                && matches!(request.waiting.output.ready(now), OutputReady::Ready)
-                && engine.stagger_eligible(request.sampler.greedy());
-            if !eligible {
-                break;
+        let mut members: Vec<Staggered> = Vec::new();
+        if continuing > 0 {
+            for _ in 0..continuing {
+                let (id, step) = self.inflight.remove(0);
+                let position = self
+                    .requests
+                    .iter()
+                    .position(|request| request.waiting.completion.request_id() == id);
+                if let Some(position) = position {
+                    members.push(Staggered {
+                        request: self.requests.remove(position).expect("position was just found"),
+                        launch: Some(Ok(crate::StaggerLaunch::Graph(step))),
+                        replayed: None,
+                        next: None,
+                    });
+                }
             }
-            count += 1;
-        }
-        if count < 2 {
-            return Ok(false);
+            if members.is_empty() {
+                return Ok(false);
+            }
+        } else {
+            // Consecutive decoding, unblocked, eligible requests from the front of the queue.
+            let (engine, requests) = (&self.engine, &mut self.requests);
+            let mut count = 0;
+            for request in requests.iter_mut().take(stagger) {
+                let eligible = matches!(request.phase, Phase::Decode)
+                    && matches!(request.waiting.output.ready(now), OutputReady::Ready)
+                    && engine.stagger_eligible(request.sampler.greedy());
+                if !eligible {
+                    break;
+                }
+                count += 1;
+            }
+            if count < 2 {
+                return Ok(false);
+            }
+            for _ in 0..count {
+                members.push(Staggered {
+                    request: self.requests.pop_front().unwrap(),
+                    launch: Some(Ok(crate::StaggerLaunch::Stopped)),
+                    replayed: None,
+                    next: None,
+                });
+            }
         }
         let started = Instant::now();
-        crate::schedule::stagger_trace::begin(self.stagger_stats.0 + 1, count, started);
+        crate::schedule::stagger_trace::begin(self.stagger_stats.0 + 1, members.len(), started);
         let round = self.stagger_stats.0 + 1;
         let trace = self.engine.trace_stagger();
         self.engine.set_serve_graphs(self.budget.active == 1).map_err(quantum::internal)?;
         // A prefill resets the crossing staging slots to one: back to one per step in flight.
         self.engine.arm_staggered_decode(stagger).map_err(quantum::internal)?;
-        let mut members: Vec<Staggered> = (0..count)
-            .map(|_| Staggered {
-                request: self.requests.pop_front().unwrap(),
-                launch: Some(Ok(crate::StaggerLaunch::Stopped)),
-                replayed: None,
-            })
-            .collect();
         // Every member grows and enqueues first, alone with the engine: no graph of a step
         // in flight is retired under another's growth.
         let queued: usize = self.requests.iter().map(|other| other.live.bytes().0).sum();
         let live: usize = members.iter().map(|member| member.request.live.bytes().0).sum();
         for member in &mut members {
+            if matches!(member.launch, Some(Ok(crate::StaggerLaunch::Graph(_)))) {
+                continue;
+            }
             let request = &mut member.request;
             let fixed = request.live.draft_bytes() + request.waiting.image_bytes();
             if let Err(error) = self.grow_charge(request) {
@@ -733,17 +770,36 @@ impl Scheduler<'_> {
                 member.replayed = Some(graphs.len() - 1);
             }
         }
+        // `INKSPREN_STAGGER_STREAM=1` (experimental, off by default): when nothing else could
+        // run in its place, each member's next step starts as soon as its own token is back,
+        // under the last blocks of the later members. Measured no faster than a self-contained
+        // round at 4 requests: shard 1 then opens every round with the previous round's
+        // second blocks, spaced by the host's token reads, while shard 0 waits on them.
+        static STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let stream = *STREAM.get_or_init(|| std::env::var_os("INKSPREN_STAGGER_STREAM").is_some_and(|v| v == "1"))
+            && members.len() >= 2
+            && self
+                .requests
+                .iter_mut()
+                .all(|request| !matches!(request.waiting.output.ready(now), OutputReady::Ready | OutputReady::Cancelled));
         // A failed replay fails every member; each report carries the diagnostic.
-        let replay = self.engine.stagger_replay(&mut graphs, round).map_err(quantum::internal).err();
+        let mut replay: Option<crate::Error> = None;
+        let mut failure: Option<crate::Error> = None;
+        let blocks = graphs.iter().filter_map(|graph| graph.graph.as_ref()).map(crate::schedule::Step::stagger_count).max().unwrap_or(0);
+        if let Err(error) = self.engine.stagger_replay(&mut graphs, blocks, round) {
+            replay = Some(error);
+        }
         if trace {
             crate::schedule::stagger_trace::host("replay");
         }
-        // Readbacks in launch order: a later member's lands only after the earlier one was read.
-        let mut results: Vec<std::result::Result<bool, Failure>> = Vec::with_capacity(members.len());
+        // Readbacks in launch order: each waits only for its own member's last block, so a
+        // member's next step is queued while the later members' output heads still run.
         let mut spare = crate::StaggerMember::empty();
-        for member in &mut members {
+        let mut results: Vec<std::result::Result<bool, Failure>> = Vec::with_capacity(members.len());
+        for (position, member) in members.iter_mut().enumerate() {
+            let has_graph = member.replayed.is_some();
             let request = &mut member.request;
-            let Waiting { output, decoder, completion, .. } = &mut request.waiting;
+            let Waiting { output, decoder, completion, max_tokens: _, .. } = &mut request.waiting;
             let mut sink = Sink {
                 token_digest: &mut request.token_digest,
                 log_section: &mut request.log_section,
@@ -761,6 +817,8 @@ impl Scheduler<'_> {
                 member.replayed.map_or(&mut spare, |index| &mut graphs[index]),
                 crate::StaggerMember::empty(),
             );
+            // The readback ticket is keyed by the member's slot in the replay list.
+            let graph_position = member.replayed.unwrap_or(position);
             let collected = match (member.launch.take().expect("every member launched"), replay.as_ref()) {
                 (Err(error), _) => Err(error),
                 (_, Some(error)) => Err(Failure::Internal(format!("staggered replay: {error:?}"))),
@@ -768,7 +826,7 @@ impl Scheduler<'_> {
                 (Ok(_), _) => self
                     .engine
                     .with_live(&mut request.live, self.tk.eos, |session| {
-                        session.stagger_collect(&mut graph, &mut request.sampler).map(|_| false)
+                        session.stagger_collect(&mut graph, graph_position, &mut request.sampler).map(|_| false)
                     })
                     .map_err(quantum::internal),
             };
@@ -785,31 +843,72 @@ impl Scheduler<'_> {
                 Ok(done)
             });
             request.width = 1;
+            // The next step of a member that goes on: launched and its first two blocks
+            // queued, so shard 0 works while the later members' output heads still run.
+            if stream && has_graph && replay.is_none() && matches!(collected, Ok(false)) {
+                let Waiting { output, decoder, completion, max_tokens, .. } = &mut request.waiting;
+                let mut sink = Sink {
+                    token_digest: &mut request.token_digest,
+                    log_section: &mut request.log_section,
+                    req_id: completion.request_id(),
+                    output,
+                    decoder,
+                    protocol: self.protocol,
+                    tk: self.tk,
+                    log_tokens: self.log_tokens,
+                    trace_buf: Vec::new(),
+                };
+                let launched = self.engine.with_live(&mut request.live, self.tk.eos, |session| {
+                    session.stagger_launch(*max_tokens, &mut request.sampler, |token| sink.token(token).is_ok())
+                });
+                sink.flush_log();
+                match launched {
+                    Ok(crate::StaggerLaunch::Graph(mut next)) => {
+                        if let Err(error) = self.engine.stagger_start(&mut next, position) {
+                            replay = Some(error);
+                        } else {
+                            member.next = Some(next);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => failure = Some(error),
+                }
+            }
             results.push(collected);
         }
         let tokens = results.iter().filter(|result| matches!(result, Ok(false))).count() as u64;
-        let busy = if trace {
+        if trace {
             let busy = crate::schedule::stagger_trace::report(self.stagger_stats.0 + 1, tokens);
             self.stagger_stats = (
                 self.stagger_stats.0 + 1,
                 self.stagger_stats.1 + tokens,
                 [self.stagger_stats.2[0] + busy[0] / 1e3, self.stagger_stats.2[1] + busy[1] / 1e3],
             );
-            Some(busy)
-        } else {
-            None
-        };
-        let _ = busy;
-        // Every member leaves the round: back to the queue, or retired after both shards drain.
-        let mut failure = None;
+        }
+        // Every member leaves the round: back to the queue (with its step in flight, if
+        // any), or retired after both shards drain.
         for (member, result) in members.into_iter().zip(results) {
-            match result {
-                Ok(false) => self.requests.push_back(member.request),
-                finished => {
+            match (result, member.next) {
+                (Ok(false), Some(step)) => {
+                    let id = member.request.waiting.completion.request_id().to_owned();
+                    self.inflight.push((id, step));
+                    self.requests.push_back(member.request);
+                }
+                (Ok(false), None) => self.requests.push_back(member.request),
+                (finished, step) => {
+                    // A step queued for a member that stopped is left to complete unused;
+                    // nothing of it is collected, and the drain below orders after it.
+                    drop(step);
                     if let Err(error) = self.retire(member.request, finished.map(|_| ())) {
                         failure = Some(error);
                     }
                 }
+            }
+        }
+        if replay.is_some() {
+            // The streams hold work whose steps were dropped: nothing may run under it.
+            if let Err(sync) = self.engine.sync_all() {
+                failure = Some(sync);
             }
         }
         match failure {
@@ -935,7 +1034,8 @@ impl Scheduler<'_> {
     fn advance(&mut self) -> Result<(bool, Option<Instant>)> {
         let mut wake = None;
         for _ in 0..self.requests.len() {
-            match self.stagger_round() {
+            let outcome = self.stagger_round();
+            match outcome {
                 Ok(true) => return Ok((true, wake)),
                 Ok(false) => {}
                 // Every member of a failed round was already retired by `stagger_round`.
@@ -1286,6 +1386,7 @@ pub(super) fn run(
         log_tokens: cfg.serve_log_tokens,
         stagger: stagger,
         stagger_stats: (0, 0, [0.; 2]),
+        inflight: Vec::new(),
         vision: vision::Vision::with_trace(cfg.serve_trace),
     };
     Ok(inkspren_serve::run_worker_on(

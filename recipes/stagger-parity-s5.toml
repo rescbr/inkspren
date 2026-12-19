@@ -1,0 +1,17 @@
+about = "S5 bisect: staggered split decode token-identical with the streaming pipeline on and off (4 requests, 300 tokens, 4 prompt sets)"
+assets = ["Inkling-2-Mini-UD-IQ3_XXS.gguf"]
+parity = true
+repeat = 4
+env = { INK_ROCM_DEVICES = "auto" }
+args = ["serve", "--model", "iq3", "--drafter", "off", "--greedy", "--seed", "42", "--active-requests", "8", "--serve-progress-secs", "0", "--port", "18420"]
+[client]
+program = "python3"
+args = ["tools/serve_bench.py", "--port", "18420", "--tokens", "300", "--pass-offset", "{i}", "--n", "4", "--save-text", "{out}/text"]
+[[variant]]
+name = "sequential"
+[[variant]]
+name = "stagger-4-stream"
+env = { INKSPREN_STAGGERED_DECODE = "4" }
+[[variant]]
+name = "stagger-4-nostream"
+env = { INKSPREN_STAGGERED_DECODE = "4", INKSPREN_STAGGER_STREAM = "0" }

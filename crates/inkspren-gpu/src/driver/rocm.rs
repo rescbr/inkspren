@@ -184,6 +184,11 @@ impl<T: rocmrc::ValidAsZeroBits> ReadBack<T> {
     pub unsafe fn completed_slice(&self) -> &[T] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
+
+    /// The pinned buffer's first element, for a copy queued by the caller.
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut T {
+        self.ptr
+    }
 }
 
 impl<T> ReadBack<T> {

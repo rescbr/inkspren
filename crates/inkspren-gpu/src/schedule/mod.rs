@@ -259,6 +259,13 @@ pub(super) struct Step<'a> {
     last_attn_xin: [u32; 3],
 }
 
+impl Step<'_> {
+    /// Stream of shard `shard` of the step's device(s); `None` for a shard without the split.
+    pub(crate) fn shard_stream(&self, shard: usize) -> Option<std::sync::Arc<crate::driver::Stream>> {
+        self.device.shard_ref(shard).map(|device| device.stream.clone())
+    }
+}
+
 impl<'a> Step<'a> {
     fn is_verify_live(&self) -> bool {
         #[cfg(all(feature = "rocm", feature = "iq3"))]
@@ -3906,6 +3913,7 @@ fn full_tau(model: &RuntimeModel, pos: usize) -> f32 {
 }
 
 #[cfg(all(feature = "rocm", feature = "iq3"))]
+pub(crate) mod stagger_readback;
 pub(crate) mod stagger_trace;
 #[cfg(all(feature = "serve", not(all(feature = "rocm", feature = "iq3"))))]
 pub(crate) mod stagger_trace {

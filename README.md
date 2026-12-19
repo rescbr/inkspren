@@ -82,6 +82,7 @@ Engine switches on the split (`INK_ROCM_DEVICES`), all read once per process:
 
 - `INKSPREN_STAGGERED_DECODE=N` (2..=8): `serve` interleaves the decode steps of up to N greedy, drafter-off requests across the two shards. Opt-in and off by default. Token-identical to sequential decoding (`stagger-parity` recipe). Measured with 4 requests: 138 tok/s against 96 sequential.
 - `INKSPREN_STAGGER_PRECISE_SLOT_GUARD=0`: the staggered gather's slot guard waits on the destination's whole progress (the older barrier). Default waits only on the scatter that frees its own slot.
+- `INKSPREN_STAGGER_STREAM=1` (experimental, off): a round queues each member's next step as soon as its own token is back. Token-identical, but measured no faster than a self-contained round at 4 requests (142 against 142 tok/s), so it is not the default.
 - `INKSPREN_KV_PRESIZE=ROWS` (default 1024, `0` off): `serve` allocates a request's KV banks for prompt + max_tokens up front when that fits. Each on-demand growth drains both GPUs and forces a recapture of that request's decode graphs, which cost about 6% of staggered throughput on a 600-token generation. Costs about 96 KiB per row per GPU.
 - `INKSPREN_TRACE_STAGGER=1..3` (with `INKSPREN_TRACE_STAGGER_ROUNDS=A-B`): per-round host and GPU timeline on stderr; `recipes/stagger-trace.toml` and `stagger-trace8.toml` run it.
 

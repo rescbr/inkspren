@@ -2010,7 +2010,7 @@ impl Device {
             }
         }
         self.stream.synchronize()?;
-        // SAFETY: all writes above used this stream, now drained; the held borrow
+        // SAFETY: all writes above used this stream and have completed; the held borrow
         // excludes any further submission into the returned region.
         unsafe {
             #[cfg(feature = "iq3")]

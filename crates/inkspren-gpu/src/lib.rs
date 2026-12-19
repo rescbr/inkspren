@@ -692,86 +692,120 @@ impl Engine {
             && self.tail_ref().can_capture_whole_decode()
     }
 
-    /// Interleaves the captured forwards of `members` segment by segment on the two shard
-    /// streams (member 0's segment `i`, member 1's, ... then `i + 1`), so each shard runs
-    /// another member's half while the first waits on the other. Host enqueues only; each
-    /// graph stays in its member until `Session::stagger_collect` returns it.
-    /// Exact: every crossing of the replay carries the member's live vectors, its LoopCD
-    /// reference and implant signals (`crossing_groups_live`).
+    /// Enqueues blocks `0..blocks` of every member's captured forward, block by block on the
+    /// two shard streams (member 0's block `i`, member 1's, ... then `i + 1`), skipping the
+    /// blocks a member already has in flight (`Engine::stagger_start`). Host enqueues only;
+    /// each graph stays in its member. `INKSPREN_DBG_MM=1` replays member-major instead,
+    /// `INKSPREN_DBG_STEPSYNC` drains both shards before every block.
     #[cfg(feature = "serve")]
-    pub(crate) fn stagger_replay(
-        &mut self,
-        members: &mut [StaggerMember],
-        round: u64,
-    ) -> Result<()> {
+    pub(crate) fn stagger_replay(&mut self, members: &mut [StaggerMember], blocks: usize, round: u64) -> Result<()> {
         use schedule::stagger_trace as stamp;
-        let trace = stamp::on();
-        if trace {
+        static MEMBER_MAJOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let mm = *MEMBER_MAJOR.get_or_init(|| std::env::var_os("INKSPREN_DBG_MM").is_some());
+        if stamp::on() && stamp::detail() && round + 1 == stamp::first_traced_round() {
             if let Some(split) = self.split.as_ref() {
                 let (first, second) = (self.device.stream.clone(), split.device.stream.clone());
                 stamp::probe(&first, &second, round)?;
             }
         }
-        let arena = self.device.prefill_geometry(self.arena, self.prefill_width).0;
+        let last = members.iter().filter_map(|member| member.graph.as_ref()).map(schedule::Step::stagger_count).max().unwrap_or(0);
+        let blocks = blocks.min(last);
         self.device.stream.context().bind_to_thread()?;
+        let arena = self.arena_geometry();
         let mut step = Step::new(&self.model, &mut self.device, self.split.as_mut(), &self.cache, arena, self.prefill);
-        let count = members.iter().filter_map(|member| member.graph.as_ref()).map(schedule::Step::stagger_count).max().unwrap_or(0);
-        // The gather of a member's boundary runs on the shard that just finished its
-        // segment, before the next member's scatter overwrites those arena rows there.
-        let mut staged: Vec<Option<(u64, usize)>> = vec![None; members.len()];
-        // `INKSPREN_DBG_MM=1`: member-major order (the exact, uninterleaved replay).
-        static MEMBER_MAJOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        static STEP_SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let mm = *MEMBER_MAJOR.get_or_init(|| std::env::var_os("INKSPREN_DBG_MM").is_some());
-        let order: Vec<(usize, usize)> = if mm {
-            (0..members.len()).flat_map(|m| (0..count).map(move |i| (i, m))).collect()
-        } else {
-            (0..count).flat_map(|i| (0..members.len()).map(move |m| (i, m))).collect()
-        };
-        for &(index, m) in &order {
-            if *STEP_SYNC.get_or_init(|| std::env::var_os("INKSPREN_DBG_STEPSYNC").is_some()) && m == 0 && index > 0 {
-                step.stagger_sync_all()?;
-            }
-            let Some(graph) = members[m].graph.as_ref() else { continue };
-            if index >= graph.segments.len() {
-                continue;
-            }
-            let shard = graph.segments[index].shard();
-            step.stagger_signals = members[m].signals;
-            stamp::at(index, m);
-            if index > 0 {
-                if let Some((base, slot)) = staged[m].take() {
-                    step.stagger_scatter(graph, index, (base, slot))?;
+        if mm {
+            for (m, member) in members.iter_mut().enumerate() {
+                for index in member.enqueued..blocks {
+                    Self::stagger_block(&mut step, member, m, index)?;
                 }
             }
-            if trace {
-                step.stagger_mark("pre", shard)?;
-            }
-            Step::stagger_segment(graph, index)?;
-            if trace {
-                step.stagger_mark("seg", shard)?;
-            }
-            // The next boundary's gather rides the same stream, behind this segment.
-            if index + 1 < graph.segments.len() {
-                staged[m] = step.stagger_gather(graph, index + 1)?;
-            }
-            // The forward ended on shard 1: its implant signal values go to shard 0
-            // before that request's next prelude reads them.
-            if index + 1 == graph.segments.len() {
-                step.stagger_mirror()?;
-                step.stagger_signals = None;
+        } else {
+            for index in 0..blocks {
+                for (m, member) in members.iter_mut().enumerate() {
+                    if member.enqueued <= index {
+                        Self::stagger_block(&mut step, member, m, index)?;
+                    }
+                }
             }
         }
-        if trace {
-            let (first, second) = match self.split.as_ref() {
-                Some(split) => (self.device.stream.clone(), split.device.stream.clone()),
-                None => return Ok(()),
-            };
-            stamp::end(&first, &second)?;
+        if stamp::on() && stamp::detail() {
+            if let Some(split) = self.split.as_ref() {
+                let (first, second) = (self.device.stream.clone(), split.device.stream.clone());
+                stamp::end(&first, &second)?;
+            }
         }
-        // The graphs stay with their members: each goes back into its own request's list
-        // when that request is live again (`Session::stagger_collect`).
         Ok(())
+    }
+
+    /// Arena of the replay's steps.
+    #[cfg(feature = "serve")]
+    fn arena_geometry(&self) -> crate::model::arena::Arena {
+        self.device.prefill_geometry(self.arena, self.prefill_width).0
+    }
+
+    /// One block of a member's step: the scatter of its boundary, the block, the gather of
+    /// the next boundary behind it on the same stream, and after the last block the mirror
+    /// of the member's implant signal values to shard 0. Exact for any interleaving: every
+    /// crossing carries the member's live vectors, its LoopCD reference and implant signals.
+    #[cfg(feature = "serve")]
+    fn stagger_block(step: &mut Step, member: &mut StaggerMember, m: usize, index: usize) -> Result<()> {
+        use schedule::stagger_trace as stamp;
+        static STEP_SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let Some(graph) = member.graph.as_ref() else { return Ok(()) };
+        if index >= graph.segments.len() {
+            return Ok(());
+        }
+        if *STEP_SYNC.get_or_init(|| std::env::var_os("INKSPREN_DBG_STEPSYNC").is_some()) && m == 0 && index > 0 {
+            step.stagger_sync_all()?;
+        }
+        let shard = graph.segments[index].shard();
+        step.stagger_signals = member.signals;
+        stamp::at(index, m);
+        if index > 0 {
+            if let Some((base, slot)) = member.staged.take() {
+                step.stagger_scatter(graph, index, (base, slot))?;
+            }
+        }
+        if stamp::detail() {
+            step.stagger_mark("pre", shard)?;
+        }
+        Step::stagger_segment(graph, index)?;
+        if stamp::detail() {
+            step.stagger_mark("seg", shard)?;
+        }
+        // The next boundary's gather rides the same stream, behind this segment.
+        if index + 1 < graph.segments.len() {
+            member.staged = step.stagger_gather(graph, index + 1)?;
+        }
+        // The forward ended on shard 1: its implant signal values go to shard 0 before
+        // that request's next prelude reads them.
+        if index + 1 == graph.segments.len() {
+            step.stagger_mirror()?;
+            if member.token_at != 0 {
+                let stream = step.shard_stream(1).expect("the forward ends on shard 1");
+                schedule::stagger_readback::enqueue(&stream, m, member.token_at)?;
+                schedule::stagger_trace::mark("tk", 1, &stream)?;
+            }
+        }
+        member.enqueued = index + 1;
+        step.stagger_signals = None;
+        Ok(())
+    }
+
+    /// Enqueues the first two blocks of a freshly launched step while the previous round's
+    /// output heads are still queued: shard 0 works under them, and shard 1 takes the block
+    /// after them. The rest follows in block-major order (`stagger_replay` skips what is
+    /// already queued), so no shard waits on one member while another's work sits behind it.
+    #[cfg(feature = "serve")]
+    pub(crate) fn stagger_start(&mut self, member: &mut StaggerMember, m: usize) -> Result<usize> {
+        self.device.stream.context().bind_to_thread()?;
+        let arena = self.arena_geometry();
+        let mut step = Step::new(&self.model, &mut self.device, self.split.as_mut(), &self.cache, arena, self.prefill);
+        let blocks = member.graph.as_ref().map_or(0, schedule::Step::stagger_count).min(2);
+        for index in 0..blocks {
+            Self::stagger_block(&mut step, member, m, index)?;
+        }
+        Ok(blocks)
     }
 
     /// Per-slot decode graph recording policy of both shards (the one device without a split).
@@ -2162,13 +2196,20 @@ pub(crate) struct StaggerMember {
     index: usize,
     /// Implant signal values of the member's sequence, per shard.
     signals: Option<[Option<u64>; 2]>,
+    /// Blocks of `graph` enqueued so far.
+    enqueued: usize,
+    /// The gather of the boundary after the last enqueued block, to scatter before the next.
+    staged: Option<(u64, usize)>,
+    /// Device address of the token this step writes (shard 1's token tape at `pos + 1`).
+    token_at: u64,
 }
 
 impl StaggerMember {
     /// A member without a graph (a placeholder while another one is handed around).
     pub(crate) fn empty() -> Self {
-        Self { graph: None, index: 0, signals: None }
+        Self { graph: None, index: 0, signals: None, enqueued: 0, staged: None, token_at: 0 }
     }
+
 }
 
 /// Outcome of a staggered step's launch.
@@ -2298,14 +2339,27 @@ impl Session<'_> {
         }
         let graph = step.stagger_take(index).expect("captured split graph");
         let signals = step.stagger_signal_addresses();
-        Ok(StaggerLaunch::Graph(Box::new(StaggerMember { graph: Some(graph), index, signals })))
+        use crate::driver::DevicePtr as _;
+        // The forward ends on shard 1: its replica of the token tape receives the token.
+        let tail = self.engine.tail();
+        let view = tail.toks.slice(pos + 1..pos + 2);
+        let (pointer, _guard) = view.device_ptr(&tail.stream);
+        let token_at = crate::driver::address(pointer);
+        Ok(StaggerLaunch::Graph(Box::new(StaggerMember {
+            graph: Some(graph),
+            index,
+            signals,
+            enqueued: 0,
+            staged: None,
+            token_at,
+        })))
     }
 
     /// Phase 2: shard 1's implant signal values back to shard 0 (as after every forward
     /// that ends there), then the readback of the token after the forward at `pos`. With
     /// `INKSPREN_TRACE_STAGGER`, `wait` receives the µs that readback blocked.
     #[cfg(feature = "serve")]
-    pub(crate) fn stagger_collect(&mut self, member: &mut StaggerMember, sampler: &mut Sampler) -> Result<()> {
+    pub(crate) fn stagger_collect(&mut self, member: &mut StaggerMember, position: usize, sampler: &mut Sampler) -> Result<()> {
         if let Some(graph) = member.graph.take() {
             self.engine.device.stream.context().bind_to_thread()?;
             let mut step = Step::new(
@@ -2320,7 +2374,13 @@ impl Session<'_> {
         }
         self.pos += 1;
         let started = Instant::now();
-        self.pending = Some(self.choose(sampler)?);
+        // Only this member's token is awaited: later members' last blocks may still be queued.
+        let token = if member.token_at != 0 && sampler.greedy() {
+            schedule::stagger_readback::take(position)?
+        } else {
+            self.choose(sampler)?
+        };
+        self.pending = Some(token);
         schedule::stagger_trace::wait(started.elapsed().as_secs_f64() * 1e6);
         schedule::stagger_trace::host("readback");
         Ok(())
