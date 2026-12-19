@@ -88,6 +88,17 @@ pub(crate) fn level() -> u8 {
         .min(3)
 }
 
+/// `round` is inside `INKSPREN_TRACE_STAGGER_ROUNDS`.
+pub(crate) fn in_window(round: u64) -> bool {
+    let (first, last) = parse_range(std::env::var_os("INKSPREN_TRACE_STAGGER_ROUNDS"));
+    (first..=last).contains(&(round as usize))
+}
+
+/// Host µs since the round began at the end of its phase `label`.
+pub(crate) fn host_us(label: &str) -> Option<f64> {
+    CURRENT.with_borrow(|current| current.as_ref().and_then(|trace| trace.hosts.iter().rev().find(|(at, _)| *at == label).map(|(_, us)| *us)))
+}
+
 /// `INKSPREN_TRACE_STAGGER` is set.
 pub(crate) fn on() -> bool {
     LEVEL.with(|level| *level != 0)
@@ -471,6 +482,26 @@ fn timeline(trace: &Trace) {
     }
     let busy = |shard: usize| sums[shard][Class::Segment as usize] + sums[shard][Class::Gather as usize] + sums[shard][Class::Scatter as usize];
     let wake = crossings.iter().cloned().reduce(f64::min);
+    // The token copies: each one's enqueue on the host clock and its stamp on shard 1's
+    // clock, relative to the first copy's stamp.
+    let mut copies = Vec::new();
+    // The last output-head graph's end on shard 1's clock anchors them: a copy stamped
+    // before it ran behind its own head; one after it waited for every head.
+    let last_head = orders[1].iter().copied().filter(|&index| trace.marks[index].label == "seg").next_back().map(|last| clock(last));
+    let first = orders[1].iter().copied().find(|&index| trace.marks[index].label == "tk").map(|first| clock(first)).unwrap_or(0.0);
+    for &index in orders[1].iter().filter(|&&index| trace.marks[index].label == "tk") {
+        copies.push(format!(
+            "m{} enq={:.0} after_own_head={:.0} after_last_head={:.0} first=+{:.0}",
+            trace.marks[index].at.0,
+            trace.marks[index].host_us,
+            (0..index).rev().find(|&other| trace.marks[other].shard == 1 && trace.marks[other].label == "seg").map_or(f64::NAN, |own| clock(index) - clock(own)),
+            last_head.map_or(f64::NAN, |last| clock(index) - last),
+            clock(index) - first
+        ));
+    }
+    if !copies.is_empty() {
+        eprintln!("[stagger-d] token copies (shard 1 clock, us): {}", copies.join(" | "));
+    }
     for shard in 0..2 {
         let [segment, gather, scatter, guard, host, cross, tail] = sums[shard];
         eprintln!(

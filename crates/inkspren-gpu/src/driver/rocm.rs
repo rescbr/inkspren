@@ -185,6 +185,11 @@ impl<T: rocmrc::ValidAsZeroBits> ReadBack<T> {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
+    /// Shard of the stream this buffer's copies run on.
+    pub(crate) fn ordinal(&self) -> usize {
+        self.event.context().ordinal()
+    }
+
     /// The pinned buffer's first element, for a copy queued by the caller.
     pub(crate) fn as_mut_ptr(&mut self) -> *mut T {
         self.ptr

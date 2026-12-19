@@ -11,7 +11,7 @@ args = ["tools/serve_bench.py", "--port", "18420", "--tokens", "300", "--pass-of
 name = "sequential"
 [[variant]]
 name = "stagger-4-stream"
-env = { INKSPREN_STAGGERED_DECODE = "4" }
+env = { INKSPREN_STAGGERED_DECODE = "4", INKSPREN_STAGGER_STREAM = "1" }
 [[variant]]
 name = "stagger-4-nostream"
 env = { INKSPREN_STAGGERED_DECODE = "4", INKSPREN_STAGGER_STREAM = "0" }

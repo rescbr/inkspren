@@ -714,6 +714,7 @@ impl Scheduler<'_> {
         }
         let started = Instant::now();
         crate::schedule::stagger_trace::begin(self.stagger_stats.0 + 1, members.len(), started);
+        crate::schedule::stagger_readback::begin(started);
         let round = self.stagger_stats.0 + 1;
         let trace = self.engine.trace_stagger();
         self.engine.set_serve_graphs(self.budget.active == 1).map_err(quantum::internal)?;
@@ -772,9 +773,11 @@ impl Scheduler<'_> {
         }
         // `INKSPREN_STAGGER_STREAM=1` (experimental, off by default): when nothing else could
         // run in its place, each member's next step starts as soon as its own token is back,
-        // under the last blocks of the later members. Measured no faster than a self-contained
-        // round at 4 requests: shard 1 then opens every round with the previous round's
-        // second blocks, spaced by the host's token reads, while shard 0 waits on them.
+        // under the last blocks of the later members. NOT EXACT: one request per run differs
+        // from sequential (`stagger-parity-s5`, with and without patches), and with the
+        // loop-escape implant it is no faster than a self-contained round: each member's
+        // mirror scatter waits on shard 0 ahead of the next step's first block, so that
+        // block still starts only after the last head (without implants: 179 against 138).
         static STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let stream = *STREAM.get_or_init(|| std::env::var_os("INKSPREN_STAGGER_STREAM").is_some_and(|v| v == "1"))
             && members.len() >= 2
@@ -876,6 +879,7 @@ impl Scheduler<'_> {
             }
             results.push(collected);
         }
+        crate::schedule::stagger_readback::report(round);
         let tokens = results.iter().filter(|result| matches!(result, Ok(false))).count() as u64;
         if trace {
             let busy = crate::schedule::stagger_trace::report(self.stagger_stats.0 + 1, tokens);
