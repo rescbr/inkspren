@@ -1,0 +1,13 @@
+about = "Prefill 2.4K / 12K / 33.6K tokens: one GPU, split sequential, split pipelined"
+assets = ["Inkling-2-Mini-UD-IQ3_XXS.gguf"]
+repeat = 1
+args = ["run", "--model", "iq3", "--file", "{prompt_file}", "--ctx", "{ctx}", "--max-tokens", "16", "--effort", "0.0", "--greedy", "--drafter", "off"]
+prompt_tokens = [2400, 11400, 32700]
+[[variant]]
+name = "single"
+[[variant]]
+name = "split-sequential"
+env = { INK_ROCM_DEVICES = "auto", INKSPREN_PIPELINED_PREFILL = "0" }
+[[variant]]
+name = "split-pipelined"
+env = { INK_ROCM_DEVICES = "auto" }

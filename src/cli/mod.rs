@@ -700,6 +700,11 @@ pub(crate) fn init_tracing() {
 pub(crate) fn main() -> Result<()> {
     let span = tracing::info_span!("startup");
     let _guard = span.enter();
+    eprintln!(
+        "[inkspren] {} git={}",
+        env!("CARGO_PKG_VERSION"),
+        env!("INKSPREN_GIT_REV")
+    );
     let argv = std::env::args_os()
         .skip(1)
         .map(|arg| arg.into_string())

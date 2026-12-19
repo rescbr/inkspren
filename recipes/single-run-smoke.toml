@@ -1,0 +1,3 @@
+about = "Single GPU, one prompt, drafter on: does the engine start and decode"
+assets = ["Inkling-2-Mini-UD-IQ3_XXS.gguf"]
+args = ["run", "--model", "iq3", "--max-tokens", "256", "--prompt", "{prompt}"]

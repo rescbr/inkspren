@@ -1,0 +1,4 @@
+about = "AIME 2025 + 2026, KV8 default arm, low effort (benchmarks/engine/run_eval_suites.py)"
+program = "python3"
+args = ["benchmarks/engine/run_eval_suites.py", "--arms", "kv8_default", "--suites", "aime_2025", "aime_2026", "--effort", "low"]
+timeout = 86400

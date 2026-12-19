@@ -1,0 +1,12 @@
+about = "Multistream feature dump on the split must be byte-identical to one GPU (needs data/multistream/episodes.jsonl)"
+assets = ["Inkling-2-Mini-UD-IQ3_XXS.gguf"]
+parity = true
+# The dump is written to {prompt_file}.msfeat, i.e. a fresh path per run under runs/<id>/.
+args = ["multistream", "--model", "iq3", "--base", "--tick-script", "data/multistream/episodes.jsonl", "--max-ticks", "128",
+        "--dump-features", "{prompt_file}.msfeat"]
+summary = "tick|dump|tok/s"
+[[variant]]
+name = "single"
+[[variant]]
+name = "split"
+env = { INK_ROCM_DEVICES = "auto" }

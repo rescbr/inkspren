@@ -1,0 +1,17 @@
+about = "S1 bisect: which debug switch makes staggered decode exact (member-major, per-segment sync, all vectors carried)"
+assets = ["Inkling-2-Mini-UD-IQ3_XXS.gguf"]
+repeat = 4
+env = { INK_ROCM_DEVICES = "auto", INKSPREN_STAGGER_PRECISE_SLOT_GUARD = "1" }
+args = ["serve", "--model", "iq3", "--drafter", "off", "--greedy", "--seed", "42", "--active-requests", "8", "--serve-progress-secs", "0", "--port", "18420"]
+[client]
+program = "python3"
+args = ["tools/serve_bench.py", "--port", "18420", "--tokens", "600", "--n", "4", "--save-text", "{out}/text"]
+[[variant]]
+name = "sequential"
+env = { }
+[[variant]]
+name = "plain"
+env = { INKSPREN_STAGGERED_DECODE = "2" }
+[[variant]]
+name = "step-sync"
+env = { INKSPREN_STAGGERED_DECODE = "2", INKSPREN_DBG_STEPSYNC = "1" }

@@ -1,0 +1,6 @@
+about = "DFlash2 decode with per-step host/GPU phase trace"
+assets = ["Inkling-2-Mini-UD-IQ3_XXS.gguf"]
+env = { INKSPREN_TRACE_STEP = "2" }
+summary = "\\[step-trace\\]|decode: drafter"
+args = ["run", "--model", "iq3", "--max-tokens", "96", "--greedy", "--drafter", "auto", "--prompt", "{prompt}"]
+prompts = ["Write a clean, well-commented Python implementation of Dijkstra's shortest-path algorithm with path reconstruction and time complexity notes."]

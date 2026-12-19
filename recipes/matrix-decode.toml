@@ -1,0 +1,18 @@
+about = "Single-GPU decode matrix: five prompts, drafter off and on, greedy"
+assets = ["Inkling-2-Mini-UD-IQ3_XXS.gguf"]
+warmup = 1
+repeat = 2
+args = ["run", "--model", "iq3", "--max-tokens", "256", "--greedy", "--prompt", "{prompt}"]
+prompts = [
+  "Write a clean, well-commented Python implementation of Dijkstra's shortest-path algorithm with path reconstruction and time complexity notes.",
+  "Write a concise C++17 red-black tree insertion implementation with left/right rotations and fixup logic.",
+  "Prove that there are infinitely many primes congruent to 3 modulo 4. Keep the proof clear and self-contained.",
+  "Explain how TCP CUBIC and BBR differ in congestion control, bottleneck queue behavior, and fairness.",
+  "Write a vivid 200-word scene about an archivist discovering a mechanical loom that weaves weather forecasts.",
+]
+[[variant]]
+name = "drafter-off"
+args = ["--drafter", "off"]
+[[variant]]
+name = "drafter-on"
+args = ["--drafter", "auto"]

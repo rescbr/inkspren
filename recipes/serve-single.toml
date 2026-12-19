@@ -1,0 +1,20 @@
+about = "One GPU, 1..8 concurrent requests, drafter off, greedy"
+assets = ["Inkling-2-Mini-UD-IQ3_XXS.gguf"]
+repeat = 2
+env = {}
+args = ["serve", "--model", "iq3", "--drafter", "off", "--greedy", "--seed", "42", "--active-requests", "8", "--serve-progress-secs", "0", "--port", "18420"]
+[client]
+program = "python3"
+args = ["tools/serve_bench.py", "--port", "18420", "--tokens", "600"]
+[[variant]]
+name = "n1"
+client_args = ["--n", "1"]
+[[variant]]
+name = "n2"
+client_args = ["--n", "2"]
+[[variant]]
+name = "n4"
+client_args = ["--n", "4"]
+[[variant]]
+name = "n8"
+client_args = ["--n", "8"]

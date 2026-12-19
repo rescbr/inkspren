@@ -1,0 +1,14 @@
+about = "Split decode must be token-identical to one GPU (greedy, drafter off, loop-escape off: it fires on wall-clock timing)"
+assets = ["Inkling-2-Mini-UD-IQ3_XXS.gguf"]
+parity = true
+args = ["run", "--model", "iq3", "--max-tokens", "512", "--greedy", "--drafter", "off", "--no-patch", "--prompt", "{prompt}"]
+prompts = [
+  "Write a clean, well-commented Python implementation of Dijkstra's shortest-path algorithm with path reconstruction and time complexity notes.",
+  "Prove that there are infinitely many primes congruent to 3 modulo 4. Keep the proof clear and self-contained.",
+  "List the first forty prime numbers and explain the sieve you used.",
+]
+[[variant]]
+name = "single"
+[[variant]]
+name = "split"
+env = { INK_ROCM_DEVICES = "auto" }

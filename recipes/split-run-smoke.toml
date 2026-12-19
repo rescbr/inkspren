@@ -1,0 +1,10 @@
+about = "Pipeline split, one prompt, drafter on and off"
+assets = ["Inkling-2-Mini-UD-IQ3_XXS.gguf"]
+env = { INK_ROCM_DEVICES = "auto" }
+args = ["run", "--model", "iq3", "--max-tokens", "256", "--prompt", "{prompt}"]
+[[variant]]
+name = "drafter-off"
+args = ["--drafter", "off"]
+[[variant]]
+name = "drafter-on"
+args = ["--drafter", "auto"]

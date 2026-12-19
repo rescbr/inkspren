@@ -1,0 +1,6 @@
+about = "Pipelined split prefill with the per-sub-chunk trace (12K prompt)"
+assets = ["Inkling-2-Mini-UD-IQ3_XXS.gguf"]
+env = { INK_ROCM_DEVICES = "auto", INKSPREN_TRACE_PIPELINE = "1" }
+summary = "\\[pipe\\]|prompt \\d+ tok"
+args = ["run", "--model", "iq3", "--file", "{prompt_file}", "--ctx", "{ctx}", "--max-tokens", "16", "--effort", "0.0", "--greedy", "--drafter", "off"]
+prompt_tokens = [11400]

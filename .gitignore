@@ -21,3 +21,6 @@ benchmarks/harness/.env
 benchmarks/harness/*.env
 /tools/indexer_distill/checkpoints/
 /data/
+
+# recipe runner output (tools/run_recipe.py)
+/runs/

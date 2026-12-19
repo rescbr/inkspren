@@ -61,6 +61,23 @@ A couple of subtle details about option handling:
 - **Backend compatibility.** If you set an option that the current backend doesn't use, `inkspren` prints a single warning to stderr explaining the fallback it chose. If an option would silently change numerical exactness on that backend, `inkspren` refuses it with an error instead.
 - **Server sampling defaults.** `serve` uses your configured sampling settings as defaults for requests that omit `temperature`, `top_p`, or `top_k`, while any values in an individual HTTP request override those defaults for that request.
 
+### Reproducible runs (recipes)
+
+Every benchmark, parity check and profile run goes through one file, so a number can always be traced to its exact command, environment and machine state:
+
+```bash
+cargo build --release
+python3 tools/run_recipe.py --list                         # every recipe and what it measures
+python3 tools/run_recipe.py matrix-decode                  # recipes/matrix-decode.toml
+python3 tools/run_recipe.py serve-split --repeat 3         # more timed passes
+```
+
+A recipe (`recipes/<name>.toml`, stdlib TOML) names the program, its `args`, recipe-only `env` variables, the model `assets` it needs, `warmup` (discarded) and `repeat` (timed) counts, optional `pre` / `post` shell commands, a `[client]` for `serve` recipes (`tools/serve_bench.py`: N concurrent requests, aggregate tok/s in the window where all N decode, per-request token digests), `[[variant]]` tables (each gets the whole run loop) and `parity = true` (all timed runs of a prompt must produce the same tokens). `{prompt}`, `{prompt_file}`, `{prompt_id}` and `{ctx}` are substituted in `args`.
+
+The runner scrubs every inherited `INK*` / `INKSPREN__*` variable, forces `INK_ASSET_CACHE` (`~/ai-models/inkspren`, `--cache` to move it) and `INK_OFFLINE=1`, refuses to start while another `inkspren` is running or an asset is missing, and writes `runs/<utc-timestamp>-<name>/`: per run the argv, env delta, `stdout`, `stderr`, exit code and wall time, plus `run.json` with the git rev and dirty flag, kernel, ROCm version, per-GPU name, clocks, temperature and power before and after, and the `pcie-link-check.py --json` report. Every engine build prints `inkspren <version> git=<rev><-dirty>` as its first stderr line.
+
+GPU clocks drop between runs and ramp back slowly, which can make a first pass slower than later ones; that is what the discarded `warmup` run absorbs. `tools/gpu-clocks-high.sh` / `tools/gpu-clocks-auto.sh` pin both cards to the high performance level and hand control back to the driver (sudo) through a recipe's `pre` / `post`. On RX 9070 XT + RX 9070 the pin is flat but slower than the driver's own `auto` level (93.8 against 108.5 tok/s single-GPU decode, `gpu-clocks-high` against `matrix-decode`), so no recipe keeps it; the `gpu-clocks-*` recipes remain for re-measuring on other cards.
+
 ## Linux (ROCm)
 
 On Linux, `run`, `chat`, and `serve` enable LoopCD-Hidden guidance by default (Inkling's built-in hidden-state guidance for looped layers). Pass `--loopcd off` if you want unguided generation. If you have multiple GPUs, set `INK_ROCM_DEVICE` to pick the device index (the default is `0`).

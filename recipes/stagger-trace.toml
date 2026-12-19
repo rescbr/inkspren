@@ -1,0 +1,9 @@
+about = "Staggered split decode with the per-round GPU timeline (level 3)"
+assets = ["Inkling-2-Mini-UD-IQ3_XXS.gguf"]
+repeat = 1
+env = { INK_ROCM_DEVICES = "auto", INKSPREN_STAGGERED_DECODE = "4", INKSPREN_STAGGER_PRECISE_SLOT_GUARD = "1", INKSPREN_TRACE_STAGGER = "3" }
+summary = "\\[stagger\\]|tok_s"
+args = ["serve", "--model", "iq3", "--drafter", "off", "--greedy", "--seed", "42", "--active-requests", "8", "--serve-progress-secs", "0", "--port", "18420"]
+[client]
+program = "python3"
+args = ["tools/serve_bench.py", "--port", "18420", "--tokens", "96"]

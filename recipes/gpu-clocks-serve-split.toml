@@ -1,0 +1,16 @@
+about = "serve-split (2 and 4 requests) with both GPUs pinned to the high performance level"
+assets = ["Inkling-2-Mini-UD-IQ3_XXS.gguf"]
+repeat = 3
+pre = ["tools/gpu-clocks-high.sh"]
+post = ["tools/gpu-clocks-auto.sh"]
+env = { INK_ROCM_DEVICES = "auto" }
+args = ["serve", "--model", "iq3", "--drafter", "off", "--greedy", "--seed", "42", "--active-requests", "8", "--serve-progress-secs", "0", "--port", "18420"]
+[client]
+program = "python3"
+args = ["tools/serve_bench.py", "--port", "18420", "--tokens", "600", "--passes", "3"]
+[[variant]]
+name = "n2"
+client_args = ["--n", "2"]
+[[variant]]
+name = "n4"
+client_args = ["--n", "4"]

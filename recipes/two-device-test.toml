@@ -1,0 +1,4 @@
+about = "HIP two-device peer crossing test (ignored cargo test, release)"
+program = "cargo"
+args = ["test", "--release", "--locked", "-p", "inkspren-gpu", "--features", "rocm,iq3,q4,serve,cartridge", "--lib", "two_devices", "--", "--ignored", "--nocapture", "--test-threads=1"]
+timeout = 1800

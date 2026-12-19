@@ -1,0 +1,38 @@
+about = "S1 gate: staggered split decode token-identical to sequential (greedy, drafter off, 4 requests, 700 tokens, 6 prompt sets, both slot guards, N=2/4/8, prefills landing mid-round)"
+assets = ["Inkling-2-Mini-UD-IQ3_XXS.gguf"]
+parity = true
+repeat = 6
+env = { INK_ROCM_DEVICES = "auto" }
+args = ["serve", "--model", "iq3", "--drafter", "off", "--greedy", "--seed", "42", "--active-requests", "8", "--serve-progress-secs", "0", "--port", "18420"]
+[client]
+program = "python3"
+args = ["tools/serve_bench.py", "--port", "18420", "--tokens", "700", "--pass-offset", "{i}", "--n", "4"]
+[[variant]]
+name = "sequential"
+[[variant]]
+name = "sequential-late"
+client_args = ["--start-gap", "1.5"]
+[[variant]]
+name = "stagger-2"
+env = { INKSPREN_STAGGERED_DECODE = "2", INKSPREN_STAGGER_PRECISE_SLOT_GUARD = "1" }
+[[variant]]
+name = "stagger-2-barrier-guard"
+env = { INKSPREN_STAGGERED_DECODE = "2", INKSPREN_STAGGER_PRECISE_SLOT_GUARD = "0" }
+[[variant]]
+name = "stagger-4"
+env = { INKSPREN_STAGGERED_DECODE = "4", INKSPREN_STAGGER_PRECISE_SLOT_GUARD = "1" }
+[[variant]]
+name = "stagger-4-late"
+env = { INKSPREN_STAGGERED_DECODE = "4", INKSPREN_STAGGER_PRECISE_SLOT_GUARD = "1" }
+client_args = ["--start-gap", "1.5"]
+[[variant]]
+name = "stagger-8"
+env = { INKSPREN_STAGGERED_DECODE = "8" }
+client_args = ["--n", "8"]
+[[variant]]
+name = "stagger-8-late"
+env = { INKSPREN_STAGGERED_DECODE = "8" }
+client_args = ["--n", "8", "--start-gap", "1.0"]
+[[variant]]
+name = "sequential-8"
+client_args = ["--n", "8"]
