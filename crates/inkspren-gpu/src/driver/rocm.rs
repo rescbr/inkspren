@@ -1009,7 +1009,7 @@ impl ShardPair {
 
     /// Address of `src` (a `malloc_shared` allocation of the other shard) as seen by shard `to`,
     /// importing and mapping it once. Binds to the owner, then to `to`.
-    fn peer_address(&self, to: usize, src: u64) -> crate::Result<u64> {
+    pub(crate) fn peer_address(&self, to: usize, src: u64) -> crate::Result<u64> {
         let from = 1 - to;
         let (base, handle, size, mapped) = {
             let shared = self.shared.borrow();

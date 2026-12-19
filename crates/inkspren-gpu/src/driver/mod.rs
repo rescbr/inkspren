@@ -165,3 +165,5 @@ Buffers:          210432 kB
 mod tests;
 #[cfg(all(test, feature = "rocm", feature = "iq3"))]
 mod peer_tests;
+#[cfg(all(test, feature = "rocm", feature = "iq3"))]
+mod handoff_tests;

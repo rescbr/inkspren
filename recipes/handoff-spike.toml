@@ -1,0 +1,24 @@
+about = "Phase A spike: cross-shard handoff mechanisms (event nodes in graphs, memory-op waits, any-order launch, host relay), ping-pong with a data check on every handoff; each case in its own child process with a watchdog (a hang is a result; the watchdog fires on 10 s without progress)"
+program = "cargo"
+args = ["test", "--release", "--locked", "-p", "inkspren-gpu", "--features", "rocm,iq3,q4,serve,cartridge", "--lib", "handoff_spike", "--", "--ignored", "--nocapture", "--test-threads=1"]
+env = { INK_ROCM_DEVICES = "auto", INK_HANDOFF_STEPS = "256", INK_HANDOFF_WATCHDOG = "10", INK_HANDOFF_ROWS = "runs/handoff-spike-rows.tsv" }
+summary = "HANDOFF|WATCHDOG|CASE-ERROR|test result"
+timeout = 3600
+repeat = 1
+
+# Every case except the fused-length sweep: 256 handoffs per case.
+[[variant]]
+name = "all"
+env = { INK_HANDOFF_CASE = "probe,busy,held,pingpong" }
+
+# The gate for the per-step graph pair: 1024 handoffs, 100 batches, 102400 per launch order.
+[[variant]]
+name = "1e5"
+env = { INK_HANDOFF_CASE = "pingpong:MemOpLocal_sysfence,pingpong:MemOpPush_sysfence,Relay", INK_HANDOFF_STEPS = "1024", INK_HANDOFF_BATCHES = "100" }
+
+# One graph per shard, 2 to 1024 waits, both flag placements, three launch orders. From 128
+# waits enqueued ahead the case deadlocks and is cut by the watchdog; 1024 in turn takes
+# longer than one watchdog period per batch and is cut too (it is slow, not stuck).
+[[variant]]
+name = "sweep"
+env = { INK_HANDOFF_CASE = "fused:", INK_HANDOFF_WATCHDOG = "4" }
