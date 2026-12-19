@@ -3905,23 +3905,15 @@ fn full_tau(model: &RuntimeModel, pos: usize) -> f32 {
     1.0 + model.log_alpha * (((pos + 1) as f32 / model.log_floor).max(1.0)).ln()
 }
 
-thread_local! {
-    static HOPS: std::cell::RefCell<(Vec<(f32, f32)>, Vec<f32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
-}
+#[cfg(all(feature = "rocm", feature = "iq3"))]
+pub(crate) mod stagger_trace;
+#[cfg(all(feature = "serve", not(all(feature = "rocm", feature = "iq3"))))]
+pub(crate) mod stagger_trace {
+    /// No staggered decode without the ROCm IQ3 split: a no-op.
+    pub(crate) fn mark(_: &'static str, _: usize, _: &crate::driver::Stream) -> crate::Result<()> {
+        Ok(())
+    }
 
-/// `INKSPREN_TRACE_STAGGER=2`: whether crossings time their wait, scatter and guard.
-pub(crate) fn trace_stagger_hops() -> bool {
-    std::env::var_os("INKSPREN_TRACE_STAGGER").is_some_and(|v| v == "2" || v == "3")
-}
-
-pub(crate) fn note_stagger_hop(wait_ms: f32, scatter_ms: f32) {
-    HOPS.with_borrow_mut(|h| h.0.push((wait_ms, scatter_ms)));
-}
-
-pub(crate) fn note_stagger_guard(guard_ms: f32) {
-    HOPS.with_borrow_mut(|h| h.1.push(guard_ms));
-}
-
-pub(crate) fn take_stagger_hops() -> (Vec<(f32, f32)>, Vec<f32>) {
-    HOPS.with_borrow_mut(std::mem::take)
+    /// No staggered decode without the ROCm IQ3 split: a no-op.
+    pub(crate) fn wait(_: f64) {}
 }

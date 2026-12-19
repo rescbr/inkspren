@@ -653,10 +653,10 @@ pub(crate) struct ShardPair {
     /// gather (`cross_gather`), so the destination's wait covers that gather and no later
     /// work of the source stream. Four: one per step in flight.
     gathered: std::cell::RefCell<[Vec<std::sync::Arc<Event>>; 2]>,
-    /// Staggered decode: per source shard, the event of its staging guard.
-    guard_event: std::cell::RefCell<[Option<std::sync::Arc<Event>>; 2]>,
     /// Staggered decode: gathers enqueued per source shard (indexes `gathered`).
     inflight: std::cell::Cell<[usize; 2]>,
+    /// Staggered decode: per source shard, the event of its staging guard.
+    guard_event: std::cell::RefCell<[Option<std::sync::Arc<Event>>; 2]>,
     /// Fixed-size twin for crossings whose scatter a captured graph bakes the address of
     /// (decode and verify rows): allocated once by `warm_crossing`, never moved.
     pinned_stage: std::cell::RefCell<[(u64, usize); 2]>,
@@ -943,8 +943,8 @@ impl ShardPair {
         gathers: std::cell::Cell::new([0; 2]),
         scattered: std::cell::RefCell::new([Vec::new(), Vec::new()]),
         gathered: std::cell::RefCell::new([Vec::new(), Vec::new()]),
-        guard_event: std::cell::RefCell::new([None, None]),
         inflight: std::cell::Cell::new([0; 2]),
+        guard_event: std::cell::RefCell::new([None, None]),
             pinned_stage: std::cell::RefCell::new([(0, 0); 2]),
             idle: std::cell::RefCell::new([None, None]),
             peer: false,
@@ -1214,6 +1214,35 @@ impl ShardPair {
         Ok(true)
     }
 
+    /// `INKSPREN_STAGGER_PRECISE_SLOT_GUARD=1` (experimental): a staggered gather's slot guard
+    /// waits only for the scatter that freed its own slot, not for the destination's progress.
+    fn precise_slot_guard() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("INKSPREN_STAGGER_PRECISE_SLOT_GUARD").is_some_and(|v| v == "1"))
+    }
+
+    /// Staggered decode with the precise slot guard: numbers the crossing of shard `from` and
+    /// order its stream behind the scatter that freed the staging slot it takes next (the
+    /// event `cross_scatter` records there); nothing with a single slot.
+    fn order_slot(&self, from: usize, source: &Stream) -> crate::Result<()> {
+        let slots = self.stage_slots.get();
+        if slots == 1 {
+            return Ok(());
+        }
+        let index = {
+            let mut gathers = self.gathers.get();
+            let index = gathers[from];
+            gathers[from] = index + 1;
+            self.gathers.set(gathers);
+            index
+        };
+        if index >= slots {
+            let event = &self.scattered.borrow()[from][index % slots];
+            source.wait(event)?;
+        }
+        Ok(())
+    }
+
     /// After a staging scatter from shard `from` with several slots: the destination has read
     /// the slot, so the gather `stage_slots` later may refill it.
     pub(crate) fn scatter_done(&self, from: usize, target: &Stream) -> crate::Result<()> {
@@ -1240,9 +1269,16 @@ impl ShardPair {
         target: &Stream,
         groups: &[(u64, u32, u32, u32)],
     ) -> crate::Result<Option<(u64, usize)>> {
-        let dbg = crate::schedule::trace_stagger_hops();
-        let g0 = dbg.then(|| source.record_event(Some(0))).transpose()?;
-        if !self.order_gather(from, source, target)? && self.staging_needs_guard(from) {
+        // `order_gather` numbers this crossing; with several staging slots it also makes the
+        // source wait for the destination's progress so far (a barrier once the host runs
+        // ahead), unless the slot guard is precise.
+        let barrier = if Self::precise_slot_guard() {
+            self.order_slot(from, source)?;
+            false
+        } else {
+            self.order_gather(from, source, target)?
+        };
+        if !barrier && self.staging_needs_guard(from) {
             // Recorded on the destination, waited on here: the source's staging buffer is
             // free once the destination's last scatter from it has run.
             let event = {
@@ -1255,10 +1291,10 @@ impl ShardPair {
             event.record(target)?;
             source.wait(&event)?;
         }
-        let g1 = dbg.then(|| source.record_event(Some(0))).transpose()?;
-        if let (Some(g0), Some(g1)) = (g0, g1) {
-            crate::schedule::note_stagger_guard(g0.elapsed_ms(&g1).unwrap_or(0.0));
+        if barrier {
+            crate::schedule::stagger_trace::mark("stall", from, source)?;
         }
+        crate::schedule::stagger_trace::mark("g0", from, source)?;
         let Some(base) = self.stage_groups(source, groups, false)?.into_iter().next() else {
             return Ok(None);
         };
@@ -1277,6 +1313,7 @@ impl ShardPair {
             std::sync::Arc::clone(&pool[from][index % Self::GATHER_EVENTS])
         };
         event.record(source)?;
+        crate::schedule::stagger_trace::mark("g1", from, source)?;
         Ok(Some((base, index)))
     }
 
@@ -1293,11 +1330,9 @@ impl ShardPair {
         staged: u64,
         slot: usize,
     ) -> crate::Result<()> {
-        let dbg = crate::schedule::trace_stagger_hops();
-        let e0 = dbg.then(|| target.record_event(Some(0))).transpose()?;
         let event = std::sync::Arc::clone(&self.gathered.borrow()[from][slot % Self::GATHER_EVENTS]);
         target.wait(&event)?;
-        let e1 = dbg.then(|| target.record_event(Some(0))).transpose()?;
+        crate::schedule::stagger_trace::mark("w", 1 - from, target)?;
         let mut copies = Vec::with_capacity(targets.len());
         let mut offset = 0usize;
         for (target, (_, words, rows, _)) in targets.iter().zip(groups) {
@@ -1305,11 +1340,13 @@ impl ShardPair {
             offset += *words as usize * *rows as usize * 4;
         }
         self.copy_rows_many(target, &copies)?;
-        let e2 = dbg.then(|| target.record_event(Some(0))).transpose()?;
-        if let (Some(e0), Some(e1), Some(e2)) = (e0, e1, e2) {
-            crate::schedule::note_stagger_hop(e0.elapsed_ms(&e1).unwrap_or(0.0), e1.elapsed_ms(&e2).unwrap_or(0.0));
+        crate::schedule::stagger_trace::mark("x", 1 - from, target)?;
+        if Self::precise_slot_guard() && self.stage_slots.get() > 1 {
+            // The destination has read this gather's slot: the next one taking it may refill it.
+            self.scattered.borrow()[from][slot % self.stage_slots.get()].record(target).map_err(Into::into)
+        } else {
+            self.scatter_done(from, target)
         }
-        self.scatter_done(from, target)
     }
 
     /// The exportable staging buffer of shard `side`, grown (power of two, never freed) to hold

@@ -260,14 +260,12 @@ impl Step<'_> {
         Ok(())
     }
 
-    /// `INKSPREN_TRACE_STAGGER`: an event on `shard`'s stream at its current tail.
-    pub(crate) fn stagger_mark(&mut self, shard: usize) -> Result<crate::driver::Event> {
-        self.device
-            .shard_ref(shard)
-            .expect("split shard")
-            .stream
-            .record_event(Some(0))
-            .map_err(Into::into)
+    /// `INKSPREN_TRACE_STAGGER`: the mark `label` on `shard`'s stream at its current tail.
+    pub(crate) fn stagger_mark(&mut self, label: &'static str, shard: usize) -> Result<()> {
+        match self.device.shard_ref(shard) {
+            Some(device) => super::stagger_trace::mark(label, shard, &device.stream),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn enable_draft_taps(&mut self, rows: usize) {

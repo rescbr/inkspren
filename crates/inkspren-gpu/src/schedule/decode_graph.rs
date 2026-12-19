@@ -139,9 +139,15 @@ impl DecodeGraph {
         self.nodes
     }
 
-    /// Shard of the stream this graph launches on (pipeline split diagnostics).
+    /// Shard of the stream this graph launches on: its index in `INK_ROCM_DEVICES` (the
+    /// device ordinals need not alternate). Pipeline split diagnostics only.
     pub(crate) fn shard(&self) -> usize {
-        self.stream.context().ordinal() & 1
+        static SPLIT: std::sync::OnceLock<Option<[usize; 2]>> = std::sync::OnceLock::new();
+        let ordinal = self.stream.context().ordinal() as usize;
+        match SPLIT.get_or_init(|| driver::split_devices().ok().flatten()) {
+            Some([a, b]) => usize::from(ordinal != *a && ordinal == *b),
+            None => ordinal & 1,
+        }
     }
 
     /// Drains this graph's stream (diagnostics).

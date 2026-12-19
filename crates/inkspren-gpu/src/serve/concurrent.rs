@@ -667,6 +667,9 @@ impl Scheduler<'_> {
             return Ok(false);
         }
         let started = Instant::now();
+        crate::schedule::stagger_trace::begin(self.stagger_stats.0 + 1, count, started);
+        let round = self.stagger_stats.0 + 1;
+        let trace = self.engine.trace_stagger();
         self.engine.set_serve_graphs(self.budget.active == 1).map_err(quantum::internal)?;
         // A prefill resets the crossing staging slots to one: back to one per step in flight.
         self.engine.arm_staggered_decode(stagger).map_err(quantum::internal)?;
@@ -712,8 +715,11 @@ impl Scheduler<'_> {
             sink.flush_log();
             self.engine.set_live_capacity(None, None);
             member.launch = Some(launched.map_err(quantum::internal));
+            if trace {
+                crate::schedule::stagger_trace::host("launch");
+                crate::schedule::stagger_trace::mark("up", 0, &self.engine.device.stream).map_err(quantum::internal)?;
+            }
         }
-        let launched = Instant::now();
         // Segment by segment: member 0's, member 1's, ... on each shard's stream.
         let mut graphs: Vec<crate::StaggerMember> = Vec::with_capacity(members.len());
         for member in &mut members {
@@ -722,11 +728,11 @@ impl Scheduler<'_> {
                 member.replayed = Some(graphs.len() - 1);
             }
         }
-        let mut marks = self.engine.trace_stagger().then(Vec::new);
-        let _ = &launched;
         // A failed replay fails every member; each report carries the diagnostic.
-        let replay = self.engine.stagger_replay(&mut graphs, marks.as_mut()).map_err(quantum::internal).err();
-        let replayed = Instant::now();
+        let replay = self.engine.stagger_replay(&mut graphs, round).map_err(quantum::internal).err();
+        if trace {
+            crate::schedule::stagger_trace::host("replay");
+        }
         // Readbacks in launch order: a later member's lands only after the earlier one was read.
         let mut results: Vec<std::result::Result<bool, Failure>> = Vec::with_capacity(members.len());
         let mut spare = crate::StaggerMember::empty();
@@ -763,6 +769,9 @@ impl Scheduler<'_> {
             };
             request.live.stats.gen_time += phase.elapsed();
             sink.flush_log();
+            if trace {
+                crate::schedule::stagger_trace::host("collect");
+            }
             // As the common advance: EOS ends the turn and is emitted once, here.
             let collected = collected.and_then(|done| {
                 if done && request.live.pending == Some(self.tk.eos) {
@@ -773,38 +782,19 @@ impl Scheduler<'_> {
             request.width = 1;
             results.push(collected);
         }
-        if self.engine.trace_stagger() {
-            eprintln!("[stagger-t] launches_us={} replay_us={} collects_us={}", (launched - started).as_micros(), (replayed - launched).as_micros(), replayed.elapsed().as_micros());
-        }
         let tokens = results.iter().filter(|result| matches!(result, Ok(false))).count() as u64;
-        let mut busy = [0f64; 2];
-        let detail = marks.as_ref().filter(|_m| self.stagger_stats.0 == 3 && self.engine.trace_stagger()).map(|m| {
-            m.iter().map(|(a, b, shard)| (m[0].0.elapsed_ms(a).ok(), a.elapsed_ms(b).ok(), *shard)).collect::<Vec<_>>()
-        });
-        if let Some(marks) = marks.as_mut() {
-            // Both streams drained: every segment's span is final.
-            for (start, end, shard) in marks.iter() {
-                busy[*shard] += start.elapsed_ms(end).map_or(0., |ms| ms as f64);
-            }
-        }
-        self.stagger_stats = (
-            self.stagger_stats.0 + 1,
-            self.stagger_stats.1 + tokens,
-            [self.stagger_stats.2[0] + busy[0], self.stagger_stats.2[1] + busy[1]],
-        );
-        if let Some(detail) = detail {
-            let line: Vec<String> = detail.iter().map(|(a, b, shard)| format!("s{shard}@{}={}", a.map(|v| format!("{v:.2}")).unwrap_or_default(), b.map(|v| format!("{v:.2}")).unwrap_or_default())).collect();
-            // Crossings time themselves only under `INKSPREN_TRACE_STAGGER=2|3`.
-            let hops = crate::schedule::take_stagger_hops();
-            eprintln!("[stagger-d] {line:?} hops(wait_ms,scatter_ms)={:?} guards_ms={:?}", hops.0, hops.1);
-        }
-        if marks.as_ref().is_some_and(|marks| !marks.is_empty()) {
-            eprintln!(
-                "[stagger] round={} members={} tokens={tokens} enqueue_us={} busy_ms=({:.3}, {:.3}) total_rounds={} total_tokens={} total_busy_ms=({:.1}, {:.1})",
-                self.stagger_stats.0, members.len(), started.elapsed().as_micros(), busy[0], busy[1],
-                self.stagger_stats.0, self.stagger_stats.1, self.stagger_stats.2[0], self.stagger_stats.2[1]
+        let busy = if trace {
+            let busy = crate::schedule::stagger_trace::report(self.stagger_stats.0 + 1, tokens);
+            self.stagger_stats = (
+                self.stagger_stats.0 + 1,
+                self.stagger_stats.1 + tokens,
+                [self.stagger_stats.2[0] + busy[0] / 1e3, self.stagger_stats.2[1] + busy[1] / 1e3],
             );
-        }
+            Some(busy)
+        } else {
+            None
+        };
+        let _ = busy;
         // Every member leaves the round: back to the queue, or retired after both shards drain.
         let mut failure = None;
         for (member, result) in members.into_iter().zip(results) {
