@@ -34,6 +34,10 @@ struct Trace {
     hosts: Vec<(&'static str, f64)>,
     /// µs the host blocked in each member's token readback.
     waits: Vec<f64>,
+    /// Host µs between the previous round's last collect and this round's start.
+    between: Option<f64>,
+    /// Milliseconds from the first round's start to this round's start.
+    since_first: Option<f64>,
     /// `(member, block)` of the replay step being enqueued.
     at: (usize, usize),
 }
@@ -89,12 +93,25 @@ pub(crate) fn detail() -> bool {
     CURRENT.with_borrow(|current| current.as_ref().is_some_and(|trace| trace.timeline))
 }
 
+thread_local! {
+    static LAST_END: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static FIRST_START: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
 /// Arms the trace of `round` with `members` requests that began at `started`.
 pub(crate) fn begin(round: u64, members: usize, started: Instant) {
     if !on() {
         return;
     }
     let (first, last) = parse_range(std::env::var_os("INKSPREN_TRACE_STAGGER_ROUNDS"));
+    // Host time between the previous round's last collect and this round's start.
+    let since_first = FIRST_START.with(|first| {
+        if first.get().is_none() {
+            first.set(Some(started));
+        }
+        first.get().map(|first| started.duration_since(first).as_secs_f64() * 1e3)
+    });
+    let between = LAST_END.with(|last| last.replace(Some(started)).map(|end| started.duration_since(end).as_micros() as f64));
     CURRENT.with_borrow_mut(|current| {
         *current = Some(Trace {
             started,
@@ -104,6 +121,8 @@ pub(crate) fn begin(round: u64, members: usize, started: Instant) {
             hosts: Vec::new(),
             waits: Vec::new(),
             at: (0, 0),
+            between,
+            since_first,
         })
     });
 }
@@ -235,6 +254,7 @@ pub(crate) fn report(round: u64, tokens: u64) -> [f64; 2] {
         return [0.0; 2];
     };
     trace.hosts.push(("round", trace.since()));
+    LAST_END.with(|last| last.set(Some(trace.started + std::time::Duration::from_micros(trace.since() as u64))));
     let phases = |labels: &[&str]| -> String {
         trace.hosts.iter().filter(|(label, _)| labels.contains(label)).map(|(_, us)| format!("{us:.0}")).collect::<Vec<_>>().join("/")
     };
@@ -258,13 +278,15 @@ pub(crate) fn report(round: u64, tokens: u64) -> [f64; 2] {
         }
     }
     eprintln!(
-        "[stagger] round={round} members={} tokens={tokens} host_us: launch={} replay={} collect={} readback_wait={} round={} | gpu_span_us=({:.0}, {:.0}) busy_us=({:.0}, {:.0}) ({})",
+        "[stagger] round={round} members={} tokens={tokens} host_us: launch={} replay={} collect={} readback_wait={} round={} between_rounds_us={} since_first_ms={:.1} | gpu_span_us=({:.0}, {:.0}) busy_us=({:.0}, {:.0}) ({})",
         trace.members,
         phases(&["launch"]),
         phases(&["replay"]),
         phases(&["collect"]),
         waits,
         phases(&["round"]),
+        trace.between.map_or_else(|| "?".to_owned(), |us| format!("{us:.0}")),
+        trace.since_first.unwrap_or(0.0),
         span(0),
         span(1),
         busy[0],

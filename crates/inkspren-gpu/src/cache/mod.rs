@@ -181,10 +181,12 @@ impl Geometry {
     }
 
     #[cfg(feature = "serve")]
-    pub(super) fn initial_sequence(&self, extent: usize) -> Self {
+    /// A live sequence for a prompt of `extent` rows; `full` is the initial capacity of the
+    /// full-attention bank (the sliding bank covers the whole extent up to `EXT`).
+    pub(super) fn sequence_with_full(&self, extent: usize, full: usize) -> Self {
         Self {
             encoding: self.encoding,
-            cap: [extent.min(EXT), MIN_CAP],
+            cap: [extent.min(EXT), full.max(MIN_CAP)],
             count: self.count,
             slots: self.slots,
             #[cfg(test)]
@@ -192,6 +194,10 @@ impl Geometry {
             #[cfg(test)]
             growth_d2d: 0,
         }
+    }
+
+    pub(super) fn initial_sequence(&self, extent: usize) -> Self {
+        self.sequence_with_full(extent, MIN_CAP)
     }
 
     #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]

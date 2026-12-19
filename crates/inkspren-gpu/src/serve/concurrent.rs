@@ -68,8 +68,13 @@ impl Waiting {
                 return None;
             }
         };
-        let charge = engine.sequence_charge(tokens.len(), engine.draft_charge())
-            + images.iter().map(crate::ImageRows::bytes).sum::<usize>();
+        let charge = engine.sequence_charge(
+            engine.live_extent(tokens.len(), request.max_tokens),
+            engine.draft_charge(),
+        ) + images
+            .iter()
+            .map(crate::ImageRows::bytes)
+            .sum::<usize>();
         // Idle tool packing rebuilds from token IDs alone. Image rows use the
         // regular checkpoint path, which binds their actual payload identity.
         let tool_lookup = images.is_empty() && !files.is_empty() && request.prefix_access != PrefixAccess::Cold;
@@ -99,7 +104,7 @@ impl Waiting {
             self.completion.finish(self.output, Err(Failure::Cancelled));
             return None;
         }
-        let state = match engine.new_live(self.tokens.len()) {
+        let state = match engine.new_live_sized(self.tokens.len(), self.max_tokens) {
             Ok(state) => state,
             Err(error) => {
                 self.completion
@@ -846,7 +851,7 @@ impl Scheduler<'_> {
         }
         let device_minimum = self
             .engine
-            .live_device_minimum(waiting.tokens.len());
+            .live_device_minimum(self.engine.live_extent(waiting.tokens.len(), waiting.max_tokens));
         let device_used: usize = self
             .requests
             .iter()

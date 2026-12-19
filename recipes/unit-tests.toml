@@ -1,0 +1,7 @@
+about = "Library unit tests (cargo test, release, all GPU crate features; GPU tests stay ignored)"
+program = "cargo"
+args = ["test", "--release", "--locked", "-p", "inkspren-gpu", "-p", "inkspren-core", "-p", "inkspren-serve",
+        "--features", "inkspren-gpu/rocm,inkspren-gpu/iq3,inkspren-gpu/q4,inkspren-gpu/serve,inkspren-gpu/cartridge",
+        "--lib", "--", "--test-threads=1"]
+timeout = 3600
+summary = "test result:|FAILED|panicked|^error"

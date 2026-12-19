@@ -17,6 +17,27 @@ pub(crate) struct Live {
     pub stats: Stats,
 }
 
+/// Token tape entries a live sequence allocates at once on the ROCm IQ3 backend.
+const TAPE_PREALLOC: usize = 64 * 1024;
+
+/// `INKSPREN_KV_PRESIZE` (default 1024 rows, `0` off): rows of KV a live sequence is allocated
+/// for at admission when prompt + max_tokens fits. A growth of a KV bank drains both shards
+/// and retires the request's segment graphs, which are then captured again (~20 ms each) while
+/// the GPUs idle; a 600-token generation grows four times (64 -> 128 -> 192 -> 256 -> 320).
+/// Costs about 96 KiB per row per shard against the on-demand sizing.
+fn kv_presize_rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    let default = 1024;
+    #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+    let default = 0;
+    *ROWS.get_or_init(|| {
+        std::env::var_os("INKSPREN_KV_PRESIZE")
+            .and_then(|value| value.into_string().ok()?.trim().parse::<usize>().ok())
+            .unwrap_or(default)
+    })
+}
+
 impl Live {
     pub(crate) fn whole_b1_replays(&self) -> u64 {
         #[cfg(all(feature = "rocm", feature = "iq3"))]
@@ -88,6 +109,35 @@ impl Engine {
         self.cache.initial_sequence(extent)
     }
 
+    /// Rows a dense, drafter-less live sequence with `prompt` input tokens and at most
+    /// `max_tokens` outputs is allocated for: everything it can reach (as the growth policy
+    /// would size it) under `kv_presize_rows`, else the prompt alone (`None` = on demand).
+    fn presized_rows(&self, prompt: usize, max_tokens: usize) -> Option<usize> {
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        let dense = !self.pager_policy.auto_sparse && self.pager_policy.kv4.is_none() && self.draft_charge() == 0;
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        let dense = false;
+        let limit = kv_presize_rows();
+        let required = prompt.saturating_add(max_tokens).saturating_add(1);
+        (dense && limit > 0 && required <= limit && required > prompt).then(|| {
+            required.saturating_add(required / 16).next_multiple_of(64)
+        })
+    }
+
+    /// Extent to charge and allocate a live sequence for.
+    pub(crate) fn live_extent(&self, prompt: usize, max_tokens: usize) -> usize {
+        self.presized_rows(prompt, max_tokens).unwrap_or(prompt)
+    }
+
+    /// `live_extent` also reserves the full-attention bank up front (`live_extent` alone
+    /// keeps the on-demand sizing of the full bank, as a prefill does).
+    pub(crate) fn new_live_sized(&self, prompt: usize, max_tokens: usize) -> Result<Live> {
+        match self.presized_rows(prompt, max_tokens) {
+            Some(rows) => self.new_live_geometry(rows, Some(rows)),
+            None => self.new_live(prompt),
+        }
+    }
+
     pub(crate) fn sequence_charge(&self, extent: usize, draft_bytes: usize) -> usize {
         self.cache.sequence_charge(extent, self.position_limit())
             + N_SLOT * NCH * 3 * size_of::<f32>()
@@ -102,15 +152,37 @@ impl Engine {
             .iter()
             .sum::<usize>()
             * size_of::<u16>()
-            + self.device.sequence_fixed_bytes(extent + 1)
+            + self.device.sequence_fixed_bytes(self.tape_len(extent))
             + Self::pager_workspace(self.prefill_width, self.cache.encoding())
             + self.draft_charge()
     }
 
+    /// Token tape entries of a live sequence: `extent + 1`, or the smaller of the position
+    /// limit and `TAPE_PREALLOC` where segment graphs bake the tape (ROCm IQ3). A growth of
+    /// the tape drains both shards and retires the request's graphs, which then have to be
+    /// captured again (about 20 ms each) while the GPUs idle; up to 256 KiB per request
+    /// removes every such growth for generations under 64K tokens.
+    fn tape_len(&self, extent: usize) -> usize {
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        let full = self.position_limit().min(TAPE_PREALLOC);
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        let full = extent + 1;
+        full.max(extent + 1)
+    }
+
     pub(crate) fn new_live(&self, extent: usize) -> Result<Live> {
+        self.new_live_geometry(extent, None)
+    }
+
+    /// `full`: a `Some` capacity for the full-attention bank from the start (a presized
+    /// sequence); `None` sizes both banks as a prefill would, on demand.
+    fn new_live_geometry(&self, extent: usize, full: Option<usize>) -> Result<Live> {
         let draft_charge = self.draft_charge();
-        let cache = self.live_geometry(extent);
-        let mut buffers = self.new_sequence(cache.allocation(), extent + 1)?;
+        let cache = match full {
+            Some(full) => self.cache.sequence_with_full(extent, full),
+            None => self.live_geometry(extent),
+        };
+        let mut buffers = self.new_sequence(cache.allocation(), self.tape_len(extent))?;
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         {
             buffers.whole.enabled = self.device.whole_decode.enabled;

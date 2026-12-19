@@ -5,7 +5,7 @@ env = { INK_ROCM_DEVICES = "auto", INKSPREN_STAGGERED_DECODE = "2"}
 args = ["serve", "--model", "iq3", "--drafter", "off", "--greedy", "--seed", "42", "--active-requests", "8", "--serve-progress-secs", "0", "--port", "18420"]
 [client]
 program = "python3"
-args = ["tools/serve_bench.py", "--port", "18420", "--tokens", "None"]
+args = ["tools/serve_bench.py", "--port", "18420", "--tokens", "600"]
 [[variant]]
 name = "n2"
 client_args = ["--n", "2"]

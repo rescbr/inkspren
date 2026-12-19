@@ -1,0 +1,15 @@
+about = "Pipeline split, staggered decode with 8 members, with and without the precise slot guard"
+assets = ["Inkling-2-Mini-UD-IQ3_XXS.gguf"]
+repeat = 2
+env = { INK_ROCM_DEVICES = "auto", INKSPREN_STAGGERED_DECODE = "8" }
+args = ["serve", "--model", "iq3", "--drafter", "off", "--greedy", "--seed", "42", "--active-requests", "8", "--serve-progress-secs", "0", "--port", "18420"]
+[client]
+program = "python3"
+args = ["tools/serve_bench.py", "--port", "18420", "--tokens", "600"]
+[[variant]]
+name = "n8"
+client_args = ["--n", "8"]
+[[variant]]
+name = "guard"
+env = { INKSPREN_STAGGER_PRECISE_SLOT_GUARD = "1" }
+client_args = ["--n", "8"]

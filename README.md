@@ -78,6 +78,13 @@ The runner scrubs every inherited `INK*` / `INKSPREN__*` variable, forces `INK_A
 
 GPU clocks drop between runs and ramp back slowly, which can make a first pass slower than later ones; that is what the discarded `warmup` run absorbs. `tools/gpu-clocks-high.sh` / `tools/gpu-clocks-auto.sh` pin both cards to the high performance level and hand control back to the driver (sudo) through a recipe's `pre` / `post`. On RX 9070 XT + RX 9070 the pin is flat but slower than the driver's own `auto` level (93.8 against 108.5 tok/s single-GPU decode, `gpu-clocks-high` against `matrix-decode`), so no recipe keeps it; the `gpu-clocks-*` recipes remain for re-measuring on other cards.
 
+Engine switches on the split (`INK_ROCM_DEVICES`), all read once per process:
+
+- `INKSPREN_STAGGERED_DECODE=N` (2..=8): `serve` interleaves the decode steps of up to N greedy, drafter-off requests across the two shards. Opt-in and off by default. Token-identical to sequential decoding (`stagger-parity` recipe). Measured with 4 requests: 138 tok/s against 96 sequential.
+- `INKSPREN_STAGGER_PRECISE_SLOT_GUARD=0`: the staggered gather's slot guard waits on the destination's whole progress (the older barrier). Default waits only on the scatter that frees its own slot.
+- `INKSPREN_KV_PRESIZE=ROWS` (default 1024, `0` off): `serve` allocates a request's KV banks for prompt + max_tokens up front when that fits. Each on-demand growth drains both GPUs and forces a recapture of that request's decode graphs, which cost about 6% of staggered throughput on a 600-token generation. Costs about 96 KiB per row per GPU.
+- `INKSPREN_TRACE_STAGGER=1..3` (with `INKSPREN_TRACE_STAGGER_ROUNDS=A-B`): per-round host and GPU timeline on stderr; `recipes/stagger-trace.toml` and `stagger-trace8.toml` run it.
+
 ## Linux (ROCm)
 
 On Linux, `run`, `chat`, and `serve` enable LoopCD-Hidden guidance by default (Inkling's built-in hidden-state guidance for looped layers). Pass `--loopcd off` if you want unguided generation. If you have multiple GPUs, set `INK_ROCM_DEVICE` to pick the device index (the default is `0`).

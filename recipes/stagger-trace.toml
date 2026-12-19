@@ -6,4 +6,4 @@ summary = "\\[stagger\\]|tok_s"
 args = ["serve", "--model", "iq3", "--drafter", "off", "--greedy", "--seed", "42", "--active-requests", "8", "--serve-progress-secs", "0", "--port", "18420"]
 [client]
 program = "python3"
-args = ["tools/serve_bench.py", "--port", "18420", "--tokens", "96"]
+args = ["tools/serve_bench.py", "--port", "18420", "--tokens", "256", "--n", "4"]
